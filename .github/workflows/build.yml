@@ -19,15 +19,24 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test
       - run: cargo build --release
+      - name: Build & Test C++ Native Windows App
+        run: |
+          cmake -B cpp/build -S cpp -DCMAKE_BUILD_TYPE=Release
+          cmake --build cpp/build --config Release
+          $cppExe = if (Test-Path "cpp/build/Release/axios24_cpp.exe") { "cpp/build/Release/axios24_cpp.exe" } else { "cpp/build/axios24_cpp.exe" }
+          $st = Start-Process -FilePath $cppExe -ArgumentList "--self-test" -Wait -PassThru
+          if ($st.ExitCode -ne 0) { exit $st.ExitCode }
+          Copy-Item $cppExe axios24_windows_cpp.exe
       - run: |
           Copy-Item target\release\axios24.exe axios24_rust.exe
-          Copy-Item target\release\axios24_emulator.exe axios24_emulator.exe
+          Compress-Archive -Path target\release\axios24_emulator.exe -DestinationPath axios24_emulator.zip -Force
       - uses: actions/upload-artifact@v4
         with:
           name: axios24-windows-x86_64
           path: |
             axios24_rust.exe
-            axios24_emulator.exe
+            axios24_windows_cpp.exe
+            axios24_emulator.zip
 
   build-linux:
     runs-on: ubuntu-24.04
@@ -83,6 +92,7 @@ jobs:
           prerelease: ${{ contains(github.ref_name, 'alpha') || contains(github.ref_name, 'beta') }}
           files: |
             artifacts/axios24-windows-x86_64/axios24_rust.exe
-            artifacts/axios24-windows-x86_64/axios24_emulator.exe
+            artifacts/axios24-windows-x86_64/axios24_windows_cpp.exe
+            artifacts/axios24-windows-x86_64/axios24_emulator.zip
             artifacts/axios24-linux-x86_64/axios24_linux_x86_64
             artifacts/axios24-android-apk/axios24_android.apk

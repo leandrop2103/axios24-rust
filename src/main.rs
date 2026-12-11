@@ -314,11 +314,15 @@ mod tests {
         assert!(!is_newer_version("0.2.4", "0.2.4"));
         assert!(!is_newer_version("0.2.3", "0.2.4"));
 
-        let sample = r#"{"tag_name":"v0.2.5","body":"- Novo EQ\n- Correcao Wi-Fi","assets":[{"browser_download_url":"https://example.com/axios24_rust.exe"}]}"#;
+        let sample = r#"{"tag_name":"v0.5.0","body":"- Novo EQ\n- Correcao Wi-Fi","assets":[{"browser_download_url":"https://example.com/axios24_android.apk"},{"browser_download_url":"https://example.com/axios24_cpp.exe"},{"browser_download_url":"https://example.com/axios24_emulator.exe"},{"browser_download_url":"https://example.com/axios24_linux_x86_64"},{"browser_download_url":"https://example.com/axios24_rust.exe"}]}"#;
         let info = parse_github_release_json(sample).expect("parse release json");
-        assert_eq!(info.version, "0.2.5");
+        assert_eq!(info.version, "0.5.0");
         assert!(info.notes.contains("Novo EQ"));
-        assert!(info.download_url.ends_with(".exe"));
+        if cfg!(windows) {
+            assert!(info.download_url.ends_with("/axios24_rust.exe"), "got {}", info.download_url);
+        } else {
+            assert!(info.download_url.ends_with("/axios24_linux_x86_64"), "got {}", info.download_url);
+        }
     }
 
     #[test]

@@ -105,14 +105,24 @@ fn extract_download_url(src: &str) -> Option<String> {
     }
     if cfg!(windows) {
         urls.iter()
-            .find(|u| u.to_lowercase().ends_with(".exe"))
+            .find(|u| {
+                let l = u.to_lowercase();
+                l.ends_with("/axios24_rust.exe") || l == "axios24_rust.exe"
+            })
+            .or_else(|| {
+                urls.iter().find(|u| {
+                    let l = u.to_lowercase();
+                    l.ends_with(".exe") && !l.contains("emulator") && !l.contains("_cpp")
+                })
+            })
             .cloned()
-            .or_else(|| urls.into_iter().next())
     } else {
         urls.iter()
-            .find(|u| !u.to_lowercase().ends_with(".exe"))
+            .find(|u| {
+                let l = u.to_lowercase();
+                l.contains("linux") && !l.ends_with(".exe") && !l.ends_with(".apk") && !l.contains("emulator")
+            })
             .cloned()
-            .or_else(|| urls.into_iter().next())
     }
 }
 

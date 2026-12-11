@@ -634,7 +634,7 @@ impl Axios24State {
             live_rta: crate::audio_rta::LiveAudioRtaEngine::default(),
             rta_peak_freq_hz: 1000.0,
             rta_peak_db: -85.0,
-            demo_running: true,
+            demo_running: false,
             sim_time: 0.0,
             channel_meters_db: [-90.0; 60],
             rta_bins_db: [-85.0; 64],

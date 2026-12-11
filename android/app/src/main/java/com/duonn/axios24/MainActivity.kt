@@ -199,6 +199,14 @@ fun TopHeaderBar(vm: AxiosViewModel, tick: Int) {
                 activeColor = Color(0xFF27AE60),
                 onClick = { vm.activeTab = MainTab.SCENES }
             )
+            if (!vm.isConnected) {
+                PillChip(
+                    text = if (vm.demoRunning) "DEMO ON" else "DEMO OFF",
+                    active = vm.demoRunning,
+                    activeColor = Color(0xFF27AE60),
+                    onClick = { vm.toggleDemoMode() }
+                )
+            }
             PillChip(
                 text = "Sel: ${vm.channelName(sel)} (${sel.shortBadge()})",
                 active = true,
@@ -907,6 +915,13 @@ fun ScenesAndNetworkScreen(vm: AxiosViewModel) {
                     if (vm.isConnected) {
                         PillChip("Ler Cena da Mesa", false, Color(0xFF2ECC71)) { vm.readAllRegistersFromHardware() }
                         PillChip("Desconectar", false, Color(0xFFE74C3C)) { vm.disconnect() }
+                    } else {
+                        PillChip(
+                            text = if (vm.demoRunning) "Modo Demo: ON" else "Ligar Modo Demo",
+                            active = vm.demoRunning,
+                            activeColor = Color(0xFF27AE60),
+                            onClick = { vm.toggleDemoMode() }
+                        )
                     }
                 }
 

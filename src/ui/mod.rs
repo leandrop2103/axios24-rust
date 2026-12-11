@@ -244,14 +244,20 @@ fn render_top_bar(
                 });
 
             // Connection / Demo badge button
-            let conn_col = match state.hw_link.mode {
-                ConnectionMode::Demo => Color32::from_rgb(46, 204, 113),
-                _ => Color32::from_rgb(0, 210, 255),
+            let (conn_txt, conn_col) = match &state.hw_link.mode {
+                ConnectionMode::Demo => {
+                    if state.demo_running {
+                        ("MODO DEMO (Offline)".to_string(), Color32::from_rgb(46, 204, 113))
+                    } else {
+                        ("OFFLINE (Conectar)".to_string(), Color32::from_rgb(185, 198, 215))
+                    }
+                }
+                other => (other.label(), Color32::from_rgb(0, 210, 255)),
             };
             if ui
                 .add(
                     egui::Button::new(
-                        RichText::new(format!("\u{f1e6} {}", state.hw_link.mode.label()))
+                        RichText::new(format!("\u{f1e6} {}", conn_txt))
                             .size(11.0)
                             .strong()
                             .color(conn_col),
@@ -305,16 +311,16 @@ fn render_top_bar(
             let demo_lbl = if state.demo_running {
                 "\u{f04b} DEMO ON"
             } else {
-                "\u{f04c} DEMO PAUSADO"
+                "\u{f04d} DEMO OFF"
             };
             if draw_pill_button(
                 ui,
                 demo_lbl,
                 state.demo_running,
                 Color32::from_rgb(39, 174, 96),
-                Vec2::new(106.0, 22.0),
+                Vec2::new(98.0, 22.0),
             )
-            .on_hover_text("Ativa/Pausa a simulação de sinal, medidores LED e RTA em tempo real")
+            .on_hover_text("Liga/Desliga a simulação de sinal, medidores LED e RTA em tempo real (Atalho: F9)")
             .clicked()
             {
                 let next = !state.demo_running;
@@ -4846,23 +4852,42 @@ fn render_connect_modal(ctx: &egui::Context, state: &mut Axios24State) {
 
         ui.separator();
         ui.vertical_centered(|ui| {
-            if ui
-                .add(
-                    egui::Button::new(
-                        RichText::new("\u{f04b} Entrar em MODO DEMO (Offline p/ Testar c/ Gráficos & RTA)")
-                            .size(16.0)
-                            .strong()
-                            .color(Color32::WHITE),
+            ui.columns(2, |cols| {
+                if cols[0]
+                    .add(
+                        egui::Button::new(
+                            RichText::new("Continuar Offline (Sem Demo)")
+                                .size(14.5)
+                                .strong()
+                                .color(Color32::from_rgb(215, 228, 245)),
+                        )
+                        .fill(Color32::from_rgb(32, 44, 62))
+                        .min_size(Vec2::new(cols[0].available_width(), 38.0)),
                     )
-                    .fill(Color32::from_rgb(39, 174, 96))
-                    .min_size(Vec2::new(ui.available_width(), 40.0)),
-                )
-                .clicked()
-            {
-                state.hw_link.connect(ConnectionMode::Demo);
-                state.demo_running = true;
-                state.show_connect_modal = false;
-            }
+                    .clicked()
+                {
+                    state.hw_link.connect(ConnectionMode::Demo);
+                    state.demo_running = false;
+                    state.show_connect_modal = false;
+                }
+                if cols[1]
+                    .add(
+                        egui::Button::new(
+                            RichText::new("\u{f04b} Ligar MODO DEMO (Simular Sinal & RTA)")
+                                .size(14.5)
+                                .strong()
+                                .color(Color32::WHITE),
+                        )
+                        .fill(Color32::from_rgb(39, 174, 96))
+                        .min_size(Vec2::new(cols[1].available_width(), 38.0)),
+                    )
+                    .clicked()
+                {
+                    state.hw_link.connect(ConnectionMode::Demo);
+                    state.demo_running = true;
+                    state.show_connect_modal = false;
+                }
+            });
         });
     });
     if !open {

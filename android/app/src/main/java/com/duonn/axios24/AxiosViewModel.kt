@@ -171,8 +171,9 @@ class AxiosViewModel(app: Application) : AndroidViewModel(app) {
     var dcaSpill by mutableStateOf<Int?>(null)
     var firmwareLayout by mutableStateOf(FirmwareLayout.AX24E_2511)
     var connectIp by mutableStateOf("172.14.10.1")
-    var connectionStatus by mutableStateOf("MODO DEMO (Offline)")
+    var connectionStatus by mutableStateOf("OFFLINE (Desconectado)")
     var isConnected by mutableStateOf(false)
+    var demoRunning by mutableStateOf(false)
     var isScanning by mutableStateOf(false)
     var localPhoneIp by mutableStateOf(AxiosProtocol.detectLocalIpv4() ?: "Desconhecido")
     val discoveredDevices = mutableStateListOf<DiscoveredDevice>()
@@ -793,6 +794,7 @@ class AxiosViewModel(app: Application) : AndroidViewModel(app) {
         val myToken = connToken.incrementAndGet()
         netRunning.set(true)
         isConnected = true
+        demoRunning = false
         lastHwRxMs.set(System.currentTimeMillis())
         acquireWifiLock()
         for (i in 0 until channelMetersDb.size) channelMetersDb[i] = -90f
@@ -904,6 +906,7 @@ class AxiosViewModel(app: Application) : AndroidViewModel(app) {
         val myToken = connToken.incrementAndGet()
         netRunning.set(true)
         isConnected = true
+        demoRunning = false
         lastHwRxMs.set(System.currentTimeMillis())
         acquireWifiLock()
         for (i in 0 until channelMetersDb.size) channelMetersDb[i] = -90f
@@ -1011,7 +1014,25 @@ class AxiosViewModel(app: Application) : AndroidViewModel(app) {
     fun disconnect() {
         stopNetworkWorker(clearDesired = true)
         isConnected = false
-        connectionStatus = "MODO DEMO (Offline)"
+        demoRunning = false
+        for (i in 0 until channelMetersDb.size) channelMetersDb[i] = -90f
+        connectionStatus = "OFFLINE (Desconectado)"
+    }
+
+    fun toggleDemoMode() {
+        if (isConnected) {
+            toast("Desconecte da mesa antes de ligar o Modo Demo")
+            return
+        }
+        demoRunning = !demoRunning
+        if (!demoRunning) {
+            for (i in 0 until channelMetersDb.size) channelMetersDb[i] = -90f
+            connectionStatus = "OFFLINE (Desconectado)"
+            toast("Modo Demo desligado")
+        } else {
+            connectionStatus = "MODO DEMO (Simulação)"
+            toast("Modo Demo ativado")
+        }
     }
 
     fun readAllRegistersFromHardware() {
@@ -1164,7 +1185,7 @@ class AxiosViewModel(app: Application) : AndroidViewModel(app) {
             while (true) {
                 delay(50)
                 t += 0.05f
-                if (!isConnected) {
+                if (!isConnected && demoRunning) {
                     for (i in 0 until 42) {
                         val sel = SelectedChannel.fromFlatId(i)
                         if (channelMuted(sel)) {
@@ -1177,7 +1198,7 @@ class AxiosViewModel(app: Application) : AndroidViewModel(app) {
                             if (lvl >= -0.5f) channelClipHold[i] = true
                         }
                     }
-                } else if (System.currentTimeMillis() - lastVuRxMs.get() > 350L) {
+                } else if (!isConnected || System.currentTimeMillis() - lastVuRxMs.get() > 350L) {
                     for (i in 0 until 42) {
                         val cur = channelMetersDb[i]
                         if (cur > -90f) {

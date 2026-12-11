@@ -610,6 +610,8 @@ impl HardwareLink {
                         .parse()
                         .unwrap_or_else(|_| SocketAddr::from(([172, 14, 10, 1], 8087)));
                     let keepalive = build_kv_frame("DEVNAME=\nFW_VER=\n", false);
+                    let vu_poll = build_param_read_frame(&VU_METER_REGS);
+                    let rta_poll = build_frame(0x46, &[0x00, 0x1F]);
 
                     loop {
                         // Check if user requested disconnect before attempting connection
@@ -624,6 +626,7 @@ impl HardwareLink {
                                 let _ = stream.set_read_timeout(Some(Duration::from_millis(20)));
                                 let _ = stream.set_nodelay(true);
                                 let _ = stream.write_all(&keepalive);
+                                let _ = stream.write_all(&vu_poll);
                                 let _ = tx_in.send(NetEvent::Connected(format!(
                                     "TCP {} (Auto-Reconnect Ativo)",
                                     target
@@ -634,6 +637,7 @@ impl HardwareLink {
                                 let mut link_dead = false;
 
                                 while !link_dead {
+                                    let mut sent_this_tick = 0usize;
                                     while let Ok(pkt) = rx_out.try_recv() {
                                         if pkt.is_empty() {
                                             return;
@@ -642,6 +646,7 @@ impl HardwareLink {
                                             link_dead = true;
                                             break;
                                         }
+                                        sent_this_tick += 1;
                                     }
                                     if link_dead {
                                         break;
@@ -689,7 +694,17 @@ impl HardwareLink {
                                         Err(_) => {}
                                     }
                                     ticks = ticks.wrapping_add(1);
-                                    if ticks % 125 == 0 {
+                                    if sent_this_tick == 0 && ticks % 4 == 0 {
+                                        if stream.write_all(&vu_poll).is_err() {
+                                            link_dead = true;
+                                        }
+                                    }
+                                    if sent_this_tick == 0 && ticks % 12 == 0 && !link_dead {
+                                        if stream.write_all(&rta_poll).is_err() {
+                                            link_dead = true;
+                                        }
+                                    }
+                                    if ticks % 125 == 0 && !link_dead {
                                         if stream.write_all(&keepalive).is_err() {
                                             link_dead = true;
                                         }
@@ -728,22 +743,73 @@ impl HardwareLink {
                         .open()
                     {
                         Ok(mut port) => {
+                            let vu_poll = build_param_read_frame(&VU_METER_REGS);
+                            let rta_poll = build_frame(0x46, &[0x00, 0x1F]);
+                            let _ = port.write_all(&vu_poll);
                             let _ = tx_in.send(NetEvent::Connected(format!(
                                 "Serial {} @ {}",
                                 port_name, baud
                             )));
                             let mut buf = [0u8; 512];
+                            let mut acc: Vec<u8> = Vec::with_capacity(2048);
+                            let mut ticks: u32 = 0;
                             loop {
-                                while let Ok(pkt) = rx_out.try_recv() {
-                                    if pkt.is_empty() {
-                                        return;
+                                let mut sent_this_tick = 0usize;
+                                while sent_this_tick < 4 {
+                                    match rx_out.try_recv() {
+                                        Ok(pkt) => {
+                                            if pkt.is_empty() {
+                                                return;
+                                            }
+                                            let _ = port.write_all(&pkt);
+                                            sent_this_tick += 1;
+                                        }
+                                        Err(_) => break,
                                     }
-                                    let _ = port.write_all(&pkt);
                                 }
                                 if let Ok(n) = port.read(&mut buf) {
                                     if n > 0 {
-                                        handle_incoming_bytes(&buf[..n], None, &tx_in);
+                                        acc.extend_from_slice(&buf[..n]);
+                                        loop {
+                                            let Some(pos) = acc.iter().position(|&b| b == 0x80) else {
+                                                acc.clear();
+                                                break;
+                                            };
+                                            if pos > 0 {
+                                                acc.drain(0..pos);
+                                            }
+                                            if acc.len() < 5 {
+                                                break;
+                                            }
+                                            let crc_off = if acc[1] == 0xFF && acc[2] == 0xFF {
+                                                0x106
+                                            } else {
+                                                acc[1] as usize
+                                            };
+                                            let total = crc_off + 2;
+                                            if crc_off < 3 || total > 512 {
+                                                acc.remove(0);
+                                                continue;
+                                            }
+                                            if acc.len() < total {
+                                                break;
+                                            }
+                                            let frame: Vec<u8> = acc[..total].to_vec();
+                                            if parse_frame(&frame).is_some() {
+                                                acc.drain(0..total);
+                                                handle_incoming_bytes(&frame, None, &tx_in);
+                                            } else {
+                                                acc.remove(0);
+                                            }
+                                        }
                                     }
+                                }
+                                ticks = ticks.wrapping_add(1);
+                                if sent_this_tick == 0 && ticks % 6 == 0 {
+                                    let _ = port.write_all(&vu_poll);
+                                }
+                                if sent_this_tick == 0 && ticks % 15 == 0 {
+                                    let _ = port.write_all(&rta_poll);
                                 }
                             }
                         }
