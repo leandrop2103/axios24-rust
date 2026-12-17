@@ -4,7 +4,7 @@ use crate::dsp::{
 };
 use crate::protocol::{
     build_demo_cmd_frame, build_kv_frame, build_media_source_frame, build_scene_op_frame,
-    decode_official_scn, decode_scene_block, encode_official_scn, load_or_create_preset_bin,
+    decode_official_scn, decode_scene_block, encode_official_scn, encode_official_scn_preserving, load_or_create_preset_bin, OfficialSceneFile, write_atomic,
     probe_udp_devices, save_preset_bin, DiscoveredDevice, FirmwareLayout, HardwareLink, NetEvent,
 };
 use std::fs;
@@ -425,6 +425,9 @@ pub struct Axios24State {
     pub regs: [u16; NUM_REGS],
     /// All 16 scenes stored in preset.bin
     pub scenes: Vec<[u16; NUM_REGS]>,
+    pub scene_sources: Vec<Option<OfficialSceneFile>>,
+    pub live_scene_image: Option<OfficialSceneFile>,
+    pub live_scene_seen: Vec<bool>,
     pub preset_bin_path: PathBuf,
     pub active_scene_idx: usize,
     pub scene_names: [String; 16],
@@ -511,7 +514,7 @@ pub struct Axios24State {
 
     // Forum Complaint Fixes: Recall Safe, Undo History, Comp GR Meter, Network Ping & USB MIDI
     pub recall_safe_channels: [bool; 42],
-    pub undo_stack: Vec<([u16; NUM_REGS], String)>,
+    pub undo_stack: Vec<([u16; NUM_REGS], String, usize, Option<OfficialSceneFile>)>,
     pub comp_gr_db: [f32; 60],
     pub last_net_rx_time: f64,
     pub net_ping_ms: u32,
@@ -519,6 +522,8 @@ pub struct Axios24State {
     pub midi: crate::midi::MidiControllerEngine,
 
     // Pro Operator Features (Auto-Mixer, DCA Spill, Clip Hold, Soundcheck Wizard, Prefs Persistence)
+    pub gain_samples: [std::collections::VecDeque<(std::time::Instant, f32)>; 24],
+    pub rta_last_rx: Option<std::time::Instant>,
     pub automix_enabled: bool,
     pub automix_channels: [bool; 24],
     pub automix_atten_db: [f32; 24],
@@ -544,15 +549,33 @@ pub struct Axios24State {
 
 impl Axios24State {
     pub fn new() -> Self {
+        #[cfg(not(test))]
         let preset_bin_path = PathBuf::from("preset.bin");
-        let scenes = load_or_create_preset_bin(&preset_bin_path);
+        #[cfg(test)]
+        let preset_bin_path = {
+            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            std::env::temp_dir().join(format!("axios-test-{}-{}.bin", std::process::id(),
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)))
+        };
+        Self::from_preset_path(preset_bin_path)
+    }
+
+    pub fn from_preset_path(preset_bin_path: PathBuf) -> Self {
+        let mut load_error = None;
+        let scenes = load_or_create_preset_bin(&preset_bin_path).unwrap_or_else(|e| {
+            load_error = Some(e.to_string());
+            vec![DEFAULT_REGS; 16]
+        });
+        let scene_sources: Vec<Option<OfficialSceneFile>> = (0..16).map(|i| fs::read(preset_bin_path.with_extension(format!("scene{:02}.scn", i+1)))
+            .ok().and_then(|b| decode_official_scn(&b))).collect();
         let mut regs = scenes.first().copied().unwrap_or(DEFAULT_REGS);
         // Enable MAIN L & R stereo link by default if not explicitly set
         if regs[0xBCC] == 0 {
             regs[0xBCC] |= 1 << 4;
         }
 
-        let scene_names = std::array::from_fn(|i| format!("Scene{}", i + 1));
+        let scene_names = std::array::from_fn(|i| scene_sources[i].as_ref()
+            .map(|source| source.name.clone()).unwrap_or_else(|| format!("Scene{}", i+1)));
         let mut channel_names = std::array::from_fn(|_| String::new());
         // Default channel names matching fcn.00452f50
         for i in 0..24 {
@@ -582,6 +605,9 @@ impl Axios24State {
             _ => 7,       // Gold DCA
         });
 
+        if let Some(source) = scene_sources[0].as_ref() {
+            for (i,name) in source.text.iter().enumerate().take(60) { channel_names[i] = name.clone(); }
+        }
         let ports = crate::protocol::list_serial_ports();
         let default_port = ports.first().cloned().unwrap_or_else(|| "COM8".to_string());
 
@@ -589,6 +615,9 @@ impl Axios24State {
         let mut state = Self {
             regs,
             scenes,
+            scene_sources,
+            live_scene_image: None,
+            live_scene_seen: Vec::new(),
             preset_bin_path,
             active_scene_idx: 0,
             scene_names,
@@ -665,6 +694,8 @@ impl Axios24State {
             net_ping_ms: 0,
             net_link_lost: false,
             midi: crate::midi::MidiControllerEngine::default(),
+            gain_samples: std::array::from_fn(|_| std::collections::VecDeque::new()),
+            rta_last_rx: None,
             automix_enabled: false,
             automix_channels: [false; 24],
             automix_atten_db: [0.0; 24],
@@ -684,9 +715,15 @@ impl Axios24State {
             update_check_rx: None,
             update_apply_rx: None,
         };
-        state.load_user_prefs();
-        state.refresh_discovery();
-        state.check_for_updates();
+        #[cfg(not(test))]
+        {
+            state.load_user_prefs();
+            state.refresh_discovery();
+            state.check_for_updates();
+        }
+        if let Some(error) = load_error {
+            state.toast(format!("Falha ao carregar cenas: {error}. Original preservado; gravação bloqueada até recuperação."));
+        }
         state
     }
 
@@ -704,6 +741,12 @@ impl Axios24State {
 
     pub fn set_reg(&mut self, reg: usize, val: u16) {
         if reg < NUM_REGS && self.regs[reg] != val {
+            if !matches!(self.hw_link.mode, crate::protocol::ConnectionMode::Demo)
+                && !self.hw_link.can_write()
+            {
+                self.toast("Controle bloqueado: aguarde resposta da mesa e firmware reconhecido.");
+                return;
+            }
             self.regs[reg] = val;
             self.hw_link.send_param(reg as u16, val);
         }
@@ -1696,20 +1739,8 @@ impl Axios24State {
 
     /// Soundcraft AFS2 Live Feedback Hunter: scans RTA peak and attenuates feedback ring with narrow notch
     pub fn run_afs2_feedback_hunt(&mut self) {
-        let peak_hz = self.rta_peak_freq_hz.clamp(60.0, 16000.0);
-        let sel = self.selected_channel;
-        let (grp, ch) = sel.group_and_index();
-        if grp == 1 || grp == 3 {
-            self.set_eq_enabled(grp, ch, true);
-            let band = if grp == 1 { 3 } else { 6 };
-            let mut b = self.peq_band(grp, ch, band);
-            b.mode = PeqBandMode::Peaking;
-            b.freq_hz = peak_hz;
-            b.gain_db = -9.0;
-            b.q = 18.0;
-            self.set_peq_band(grp, ch, band, b);
-            self.toast(format!("AFS2 Notch aplicado em {:.0} Hz (-9 dB, Q=18)", peak_hz));
-        }
+        let (group, ch) = self.selected_channel.group_and_index();
+        self.apply_anti_feedback_notch(group, ch);
     }
 
     /// Armer MixHub 24 Virtual Soundcheck (toggles input source between Live XLR/P10 & USB Multitrack 16x16)
@@ -1879,14 +1910,22 @@ impl Axios24State {
         if self.undo_stack.len() >= 25 {
             self.undo_stack.remove(0);
         }
-        self.undo_stack.push((self.regs, desc.into()));
+        self.undo_stack.push((self.regs, desc.into(), self.active_scene_idx, self.scene_sources[self.active_scene_idx].clone()));
     }
 
     pub fn undo(&mut self) {
-        if let Some((prev_regs, desc)) = self.undo_stack.pop() {
+        if let Some((prev_regs, desc, previous_idx, source)) = self.undo_stack.pop() {
+            self.active_scene_idx = previous_idx;
+            self.scene_sources[previous_idx] = source;
+            if let Err(e) = self.persist_scene_source(previous_idx) {
+                self.toast(format!("Falha ao restaurar origem da cena: {e}"));
+                return;
+            }
             self.regs = prev_regs;
             self.scenes[self.active_scene_idx] = prev_regs;
-            let _ = save_preset_bin(&self.preset_bin_path, &self.scenes);
+            if let Err(e) = save_preset_bin(&self.preset_bin_path, &self.scenes) {
+                self.toast(format!("Falha ao salvar cenas: {e}. Alterações apenas na memória; mesa não modificada.")); return;
+            }
             self.sync_full_console_to_hardware();
             self.toast(format!("Desfeito: {}", desc));
         } else {
@@ -1894,15 +1933,35 @@ impl Axios24State {
         }
     }
 
-    fn save_auto_backup(&self) {
-        let backup_path = self.preset_bin_path.with_file_name("preset_backup.bin");
-        let _ = save_preset_bin(&backup_path, &self.scenes);
+    fn save_auto_backup(&self) -> std::io::Result<()> {
+        let backup_path = self.preset_bin_path.with_extension("backup.bin");
+        save_preset_bin(&backup_path, &self.scenes)
     }
 
     pub fn recall_scene(&mut self, idx: usize) {
         if idx < 16 {
+            // A hardware scene recall replaces the entire mixer state. Local-only
+            // restoration cannot implement Recall Safe on the physical console.
+            if !matches!(self.hw_link.mode, crate::protocol::ConnectionMode::Demo) {
+                if self.recall_safe_channels.iter().any(|&safe| safe) {
+                    self.toast("Troca de cena bloqueada: Recall Safe ainda é apenas offline. Nenhum comando enviado.");
+                    return;
+                }
+                if !self.hw_link.can_write() {
+                    self.toast("Troca de cena bloqueada: aguarde resposta da mesa e firmware reconhecido.");
+                    return;
+                }
+                self.active_scene_idx = idx;
+                self.live_scene_seen.fill(false);
+                self.hw_link.send_frame(build_scene_op_frame((idx + 1) as u8, false));
+                self.hw_link.read_all_registers();
+                self.toast("Solicitação de troca de cena enviada; lendo o estado da mesa.");
+                return;
+            }
             self.push_undo(format!("Troca para Cena {}", idx + 1));
-            self.save_auto_backup();
+            if let Err(e) = self.save_auto_backup() {
+                self.toast(format!("Operação cancelada: falha ao criar backup: {e}")); return;
+            }
             let prev_regs = self.regs;
             self.active_scene_idx = idx;
             self.regs = self.scenes[idx];
@@ -1916,7 +1975,7 @@ impl Axios24State {
                         1 => 0..0x3E,
                         2 => 0xAB..0xD8,
                         3 => 0..0x6D,
-                        _ => 0..9,
+                        _ => 0xD9..0xE2,
                     };
                     for p in param_range {
                         let r = map_reg(grp, ch, p);
@@ -1927,8 +1986,6 @@ impl Axios24State {
                 }
             }
 
-            self.hw_link.send_frame(build_scene_op_frame((idx + 1) as u8, false));
-            self.hw_link.read_all_registers();
             let safe_cnt = self.recall_safe_channels.iter().filter(|&&s| s).count();
             if safe_cnt > 0 {
                 self.toast(format!(
@@ -1943,43 +2000,109 @@ impl Axios24State {
         }
     }
 
+    fn scene_source_path(&self, idx: usize) -> PathBuf {
+        self.preset_bin_path.with_extension(format!("scene{:02}.scn", idx + 1))
+    }
+
+    fn persist_scene_source(&self, idx: usize) -> std::io::Result<()> {
+        let path = self.scene_source_path(idx);
+        if let Some(source) = &self.scene_sources[idx] {
+            let names = std::array::from_fn(|i| source.text.get(i).cloned().unwrap_or_default());
+            let bytes = encode_official_scn_preserving(idx+1, &source.name, &names,
+                &source.regs, source.layout, Some(source));
+            write_atomic(&path, &bytes)
+        } else {
+            match fs::rename(&path, path.with_extension("scn.bak")) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            }
+        }
+    }
+
     pub fn save_scene(&mut self, idx: usize) {
         if idx < 16 {
+            let online = !matches!(self.hw_link.mode, crate::protocol::ConnectionMode::Demo);
+            if online && !self.hw_link.can_write() {
+                self.toast("Gravação bloqueada: conexão sem resposta recente ou firmware não reconhecido.");
+                return;
+            }
+            if online && (self.live_scene_seen.is_empty() || !self.live_scene_seen.iter().all(|v| *v)) {
+                self.toast("Gravação bloqueada: aguarde a leitura completa da cena da mesa.");
+                return;
+            }
+            let source = if online && self.live_scene_seen.iter().all(|v| *v) {
+                self.live_scene_image.clone()
+            } else { self.scene_sources[self.active_scene_idx].clone() };
+            self.scene_sources[idx] = source;
+            if let Err(error) = self.persist_scene_source(idx) {
+                self.toast(format!("Falha ao preservar origem da cena: {error}"));
+                return;
+            }
             self.active_scene_idx = idx;
             self.scenes[idx] = self.regs;
-            let _ = save_preset_bin(&self.preset_bin_path, &self.scenes);
+            if let Err(error) = save_preset_bin(&self.preset_bin_path, &self.scenes) {
+                self.toast(format!("Falha ao salvar preset.bin: {}. Nada foi enviado à mesa.", error));
+                return;
+            }
             let slot = (idx + 1) as u8;
             let mut p10 = vec![slot];
             p10.extend_from_slice(self.scene_names[idx].as_bytes());
             self.hw_link.send_frame(crate::protocol::build_frame(0x10, &p10));
             self.hw_link.send_frame(build_scene_op_frame(slot, true));
-            self.toast(format!("Cena {} ({}) salva na mesa e em preset.bin!", idx + 1, self.scene_names[idx]));
+            self.toast(if online {
+                format!("Cena {} salva localmente; gravação solicitada à mesa (sem confirmação).", idx + 1)
+            } else {
+                format!("Cena {} salva apenas no preset.bin local.", idx + 1)
+            });
         }
     }
 
     pub fn reset_scene_to_default(&mut self, idx: usize) {
         if idx < 16 {
             self.push_undo(format!("Reset Cena {}", idx + 1));
-            self.save_auto_backup();
+            if let Err(e) = self.save_auto_backup() {
+                self.toast(format!("Operação cancelada: falha ao criar backup: {e}")); return;
+            }
+            self.scene_sources[idx] = None;
+            if let Err(e) = self.persist_scene_source(idx) {
+                self.toast(format!("Falha ao limpar origem da cena: {e}")); return;
+            }
             self.scenes[idx] = DEFAULT_REGS;
             if self.active_scene_idx == idx {
                 self.regs = DEFAULT_REGS;
             }
-            let _ = save_preset_bin(&self.preset_bin_path, &self.scenes);
+            if let Err(e) = save_preset_bin(&self.preset_bin_path, &self.scenes) {
+                self.toast(format!("Falha ao salvar cenas: {e}. Alterações apenas na memória; mesa não modificada.")); return;
+            }
             self.toast(format!("Cena {} restaurada para o padrão de fábrica!", idx + 1));
         }
     }
 
+    fn begin_live_scene_capture(&mut self) {
+        let image = encode_official_scn(1, "Live", &self.channel_names, &self.regs, self.hw_link.firmware_layout);
+        self.live_scene_image = decode_official_scn(&image);
+        self.live_scene_seen = vec![false; self.hw_link.firmware_layout.num_regs()];
+    }
+
     pub fn export_scn_file(&mut self, path: &PathBuf) {
         let idx = self.active_scene_idx;
-        let bytes = encode_official_scn(
+        let online = !matches!(self.hw_link.mode, crate::protocol::ConnectionMode::Demo);
+        if online && (self.live_scene_seen.is_empty() || !self.live_scene_seen.iter().all(|v| *v)) {
+            self.toast("Exportação bloqueada: aguarde a leitura completa da cena da mesa."); return;
+        }
+        if !online && self.scene_sources[idx].is_none() && self.scene_source_path(idx).exists() {
+            self.toast("Origem da cena inválida: arquivo preservado; exportação bloqueada."); return;
+        }
+        let source = if online { self.live_scene_image.as_ref() } else { self.scene_sources[idx].as_ref() };
+        let bytes = encode_official_scn_preserving(
             idx + 1,
             &self.scene_names[idx],
             &self.channel_names,
             &self.regs,
             self.hw_link.firmware_layout,
+            source,
         );
-        if fs::write(path, bytes).is_ok() {
+        if write_atomic(path, &bytes).is_ok() {
             self.toast(format!("Cena exportada (.scn oficial): {}", path.display()));
         } else {
             self.toast("Erro ao salvar arquivo .scn");
@@ -1993,8 +2116,19 @@ impl Axios24State {
         };
 
         if let Some(scn) = decode_official_scn(&bytes) {
+            let idx = self.active_scene_idx;
+            // Preserve the complete original before updating the working state.
+            if let Err(e) = write_atomic(&self.scene_source_path(idx), &bytes) {
+                self.toast(format!("Importação cancelada: não foi possível preservar a origem: {e}")); return;
+            }
+            // Import is an offline editing operation, never a live console write.
+            self.hw_link.disconnect();
+            self.demo_running = false;
             self.push_undo(format!("Importar {}", scn.name));
-            self.save_auto_backup();
+            if let Err(e) = self.save_auto_backup() {
+                self.toast(format!("Operação cancelada: falha ao criar backup: {e}")); return;
+            }
+            self.scene_sources[idx] = Some(scn.clone());
             self.regs = scn.regs;
             let idx = self.active_scene_idx;
             self.scenes[idx] = scn.regs;
@@ -2009,15 +2143,27 @@ impl Axios24State {
                     self.channel_names[i] = format!("CH{}", i + 1);
                 }
             }
-            let _ = save_preset_bin(&self.preset_bin_path, &self.scenes);
-            self.sync_full_console_to_hardware();
-            self.toast(format!("Cena '{}' importada com sucesso!", scn.name));
+            if let Err(e) = save_preset_bin(&self.preset_bin_path, &self.scenes) {
+                self.toast(format!("Falha ao salvar cenas: {e}. Alterações apenas na memória; mesa não modificada.")); return;
+            }
+            self.toast(format!("Cena '{}' importada offline. A mesa não foi alterada. Reconecte e use Enviar Mix para aplicar.", scn.name));
         } else if let Some(regs) = decode_scene_block(&bytes) {
+            self.hw_link.disconnect();
+            self.demo_running = false;
+            self.push_undo("Importar bloco de cena");
+            self.scene_sources[self.active_scene_idx] = None;
+            if let Err(e) = self.persist_scene_source(self.active_scene_idx) {
+                self.toast(format!("Importação cancelada: {e}")); return;
+            }
+            if let Err(e) = self.save_auto_backup() {
+                self.toast(format!("Operação cancelada: falha ao criar backup: {e}")); return;
+            }
             self.regs = regs;
             self.scenes[self.active_scene_idx] = regs;
-            let _ = save_preset_bin(&self.preset_bin_path, &self.scenes);
-            self.sync_full_console_to_hardware();
-            self.toast(format!("Cena importada (bloco): {}", path.display()));
+            if let Err(e) = save_preset_bin(&self.preset_bin_path, &self.scenes) {
+                self.toast(format!("Falha ao salvar cenas: {e}. Alterações apenas na memória; mesa não modificada.")); return;
+            }
+            self.toast(format!("Cena importada offline (bloco): {}. A mesa não foi alterada.", path.display()));
         } else {
             self.toast("Erro: arquivo .scn inválido ou corrompido!");
         }
@@ -2034,10 +2180,10 @@ impl Axios24State {
                 }
                 self.toast(format!("Copiado CH{} -> CH{}!", s + 1, d + 1));
             }
-            (SelectedChannel::Output(s), SelectedChannel::Output(d)) => {
-                for p in 0x3E..0x7C {
-                    let v = self.get_reg(map_reg(3, s, p));
-                    self.set_group_param(3, d, p, v);
+            (SelectedChannel::Output(s), SelectedChannel::Output(d)) if s < 10 && d < 10 => {
+                let params: Vec<_> = (0..0x6D).map(|p| self.get_reg(map_reg(3, s, p))).collect();
+                for (p, v) in params.into_iter().enumerate() {
+                    self.set_reg(map_reg(3, d, p), v);
                 }
                 self.output_geq_db[d] = self.output_geq_db[s];
                 self.toast("Configurações de saída coladas!");
@@ -2052,6 +2198,9 @@ impl Axios24State {
     // DEMO MODE SIMULATION & HARDWARE SYNC
     // =========================================================================
     pub fn apply_dynamics_preset(&mut self, sel: SelectedChannel, preset_idx: usize) {
+        if !matches!(sel, SelectedChannel::Input(0..=24) | SelectedChannel::Output(0..=9)) {
+            self.toast("Este destino não oferece dinâmica compatível. Nenhum outro canal foi alterado."); return;
+        }
         self.push_undo("Preset Dinâmica".to_string());
         let (group, ch) = sel.group_and_index();
         let c_grp = if group == 3 { 3 } else { 1 };
@@ -2302,7 +2451,7 @@ impl Axios24State {
             }
             snap.channels[ch] = ChannelDspParams {
                 gain_db: self.input_preamp_gain_db(ch),
-                fader_db: self.channel_fader_db(sel),
+                fader_db: (self.channel_fader_db(sel) + self.automix_atten_db[ch]).clamp(-120.0, 10.0),
                 muted: self.channel_muted(sel),
                 solo: self.channel_solo(sel),
                 pan: self.input_pan(ch),
@@ -2612,19 +2761,27 @@ impl Axios24State {
             match ev {
                 NetEvent::ParamUpdates(pairs) => {
                     got_hw_packet = true;
-                    if pairs.iter().any(|&(r, _)| r as usize >= NUM_REGS) {
-                        self.hw_link.firmware_layout = FirmwareLayout::Ax24e2511;
-                    }
                     let layout = self.hw_link.firmware_layout;
                     for (reg, val) in pairs {
+                        if let Some(image) = self.live_scene_image.as_mut() {
+                            if let Some(dst) = image.device_regs.get_mut(reg as usize) {
+                                *dst = val;
+                                self.live_scene_seen[reg as usize] = true;
+                            }
+                        }
                         // Real hardware per-channel VU meter registers (from AX24E @ 0x461200):
                         // 0x02..=0x0E = Inputs 0..25, 0x29..=0x2A = FX 1..2, 0x2B..=0x2F = AUX 1..8 + MAIN L/R
                         if matches!(reg, 0x02..=0x0E | 0x29..=0x2F) {
-                            if val != 0 {
+                            {
                                 let lo_db = ((val & 0xFF) as u8 as i8 as f32).clamp(-90.0, 3.0);
                                 let hi_db = (((val >> 8) & 0xFF) as u8 as i8 as f32).clamp(-90.0, 3.0);
                                 let mut apply = |flat_id: usize, db: f32| {
                                     if flat_id < self.channel_meters_db.len() {
+                                        if flat_id < 24 {
+                                            let samples = &mut self.gain_samples[flat_id];
+                                            samples.push_back((std::time::Instant::now(), db));
+                                            while samples.len() > 32 { samples.pop_front(); }
+                                        }
                                         let prev = self.channel_meters_db[flat_id];
                                         self.channel_meters_db[flat_id] = if db >= prev {
                                             db
@@ -2661,6 +2818,9 @@ impl Axios24State {
                         }
                         if let Some(r) = layout.from_device(reg) {
                             self.regs[r as usize] = val;
+                            if let Some(image) = self.live_scene_image.as_mut() {
+                                image.regs[r as usize] = val;
+                            }
                         }
                     }
                 }
@@ -2677,6 +2837,7 @@ impl Axios24State {
                     }
                 }
                 NetEvent::RtaLevels(bands) => {
+                    self.rta_last_rx = Some(std::time::Instant::now());
                     got_hw_packet = true;
                     for (i, &b) in bands.iter().enumerate() {
                         let db = -85.0 + (b as f32 / 100.0) * 85.0;
@@ -2702,6 +2863,10 @@ impl Axios24State {
                     got_hw_packet = true;
                     if let Some(layout) = FirmwareLayout::detect(&dev.name, &dev.fw_version) {
                         self.hw_link.firmware_layout = layout;
+                        if self.live_scene_image.as_ref().is_some_and(|image| image.layout != layout) {
+                            self.begin_live_scene_capture();
+                            self.hw_link.read_all_registers();
+                        }
                     }
                     if !self.discovered_devices.iter().any(|d| d.ip == dev.ip) {
                         self.discovered_devices.push(dev);
@@ -2711,12 +2876,22 @@ impl Axios24State {
                     got_hw_packet = true;
                     // Stop offline demo meter animation when connected to live hardware/emulator
                     self.demo_running = false;
+                    self.automix_enabled = false;
+                    self.gain_samples.iter_mut().for_each(|samples| samples.clear());
+                    self.rta_last_rx = None;
+                    self.begin_live_scene_capture();
                     self.channel_meters_db = [-90.0; 60];
                     self.rta_bins_db = [-85.0; 64];
                     self.hw_link.read_all_registers();
                     self.toast(format!("Conectado: {} (lendo cena atual da mesa...)", info));
                 }
+                NetEvent::TransportOpened(info) => {
+                    got_hw_packet = false;
+                    self.net_link_lost = true;
+                    self.toast(format!("Aguardando resposta da mesa: {}", info));
+                }
                 NetEvent::Error(err) => {
+                    got_hw_packet = false;
                     self.net_link_lost = true;
                     self.toast(err);
                 }
@@ -2976,7 +3151,10 @@ impl Axios24State {
         }
 
         // Dugan-style Auto-Mixer gain sharing across enabled speech channels
-        if self.automix_enabled {
+        if !matches!(self.hw_link.mode, crate::protocol::ConnectionMode::Demo) {
+            self.automix_enabled = false;
+        }
+        if self.automix_enabled && matches!(self.hw_link.mode, crate::protocol::ConnectionMode::Demo) {
             let active_chs: Vec<usize> = (0..24)
                 .filter(|&c| self.automix_channels[c] && !self.channel_muted(SelectedChannel::Input(c)))
                 .collect();
@@ -3003,6 +3181,9 @@ impl Axios24State {
         } else {
             self.automix_atten_db = [0.0; 24];
         }
+        if self.multitrack.playing.load(std::sync::atomic::Ordering::Relaxed) {
+            self.sync_multitrack_dsp();
+        }
     }
 
     // =========================================================================
@@ -3012,6 +3193,8 @@ impl Axios24State {
     /// Effective fader value depending on whether Sends on Fader (SOF) is active
     pub fn effective_fader_db(&self, sel: SelectedChannel) -> f32 {
         match (self.sends_on_fader, sel) {
+            (SendsOnFaderTarget::MainLR, SelectedChannel::Input(ch)) if ch < 24 =>
+                (self.channel_fader_db(sel) + self.automix_atten_db[ch]).clamp(-120.0, 10.0),
             (SendsOnFaderTarget::MainLR, _) => self.channel_fader_db(sel),
             (SendsOnFaderTarget::Aux(aux), SelectedChannel::Input(ch)) => {
                 self.input_aux_send_db(ch, aux)
@@ -3026,6 +3209,8 @@ impl Axios24State {
 
     pub fn set_effective_fader_db(&mut self, sel: SelectedChannel, db: f32) {
         match (self.sends_on_fader, sel) {
+            (SendsOnFaderTarget::MainLR, SelectedChannel::Input(ch)) if ch < 24 =>
+                self.set_channel_fader_db(sel, db - self.automix_atten_db[ch]),
             (SendsOnFaderTarget::MainLR, _) => self.set_channel_fader_db(sel, db),
             (SendsOnFaderTarget::Aux(aux), SelectedChannel::Input(ch)) => {
                 self.set_input_aux_send_db(ch, aux, db);
@@ -3136,9 +3321,11 @@ impl Axios24State {
     pub fn sync_full_console_to_hardware(&mut self) {
         if matches!(self.hw_link.mode, crate::protocol::ConnectionMode::Demo) {
             self.toast("Conecte-se via UDP, TCP ou Serial primeiro para sincronizar com a mesa física.");
+        } else if !self.hw_link.can_write() {
+            self.toast("Envio bloqueado: conexão sem resposta recente ou firmware não reconhecido.");
         } else {
             self.hw_link.sync_all_registers(&self.regs);
-            self.toast("Todos os registradores DSP foram enviados para a Axios 24!");
+            self.toast("Envio da mix solicitado. Aguarde e confira o estado na mesa.");
         }
     }
 
@@ -3180,43 +3367,54 @@ impl Axios24State {
 
     /// Auto-Gain Assistant: sets preamp gain so channel peak targets -18 dBFS nominal headroom
     pub fn run_auto_gain(&mut self, ch: usize) {
-        if ch >= 24 {
-            return;
+        if ch >= 24 { return; }
+        let online = !matches!(self.hw_link.mode, crate::protocol::ConnectionMode::Demo);
+        let peak = if online {
+            if !self.hw_link.can_write() {
+                self.toast("Auto-Gain bloqueado: mesa sem resposta recente."); return;
+            }
+            let samples: Vec<_> = self.gain_samples[ch].iter()
+                .filter(|(at, _)| at.elapsed().as_secs_f32() < 2.0).collect();
+            if samples.len() < 8 || samples.first().unwrap().0.elapsed().as_secs_f32() < 0.5
+                || samples.last().unwrap().0.elapsed().as_secs_f32() > 0.3 {
+                self.toast("Auto-Gain: aguarde pelo menos 0,5 s de medição válida deste canal."); return;
+            }
+            samples.iter().map(|(_, db)| *db).fold(-90.0_f32, f32::max)
+        } else { self.channel_meters_db[ch] };
+        if !peak.is_finite() || peak <= -80.0 {
+            self.toast("Auto-Gain cancelado: sinal ausente ou inválido; ganho preservado."); return;
         }
-        let meter = self.channel_meters_db[ch];
-        let cur_gain = self.input_preamp_gain_db(ch);
-        let target_db = -18.0_f32;
-        let new_gain = if meter <= -80.0 {
-            24.0
-        } else {
-            (cur_gain + (target_db - meter)).clamp(6.0, 48.0).round()
-        };
-        self.set_input_preamp_gain_db(ch, new_gain);
-        self.toast(format!(
-            "Auto-Gain CH{}: Ganho ajustado para +{:.0} dB (Alvo nominal -18 dB)",
-            ch + 1,
-            new_gain
-        ));
+        let cur = self.input_preamp_gain_db(ch);
+        let next = (cur + (-18.0 - peak).clamp(-6.0, 6.0)).clamp(0.0, 60.0).round();
+        self.push_undo("Auto-Gain");
+        self.set_input_preamp_gain_db(ch, next);
+        self.toast(format!("Auto-Gain CH{}: +{:.0} dB (variação limitada a 6 dB)", ch+1, next));
     }
 
     /// Anti-Feedback Notch Assistant: detects the loudest frequency peak and applies a narrow surgical Notch (Q=18, -9 dB)
     pub fn apply_anti_feedback_notch(&mut self, group: u8, ch: usize) {
-        let g = group.max(1).min(3);
+        if !matches!((group,ch), (1,0..=24) | (2,0..=1) | (3,0..=9)) {
+            self.toast("Destino sem EQ compatível; nenhum canal alterado."); return;
+        }
+        let online = !matches!(self.hw_link.mode, crate::protocol::ConnectionMode::Demo);
+        let fresh_fft = self.live_rta.active && self.live_rta.latest_snapshot().captured_at
+            .is_some_and(|at| at.elapsed().as_secs_f32() < 0.5);
+        let fresh_hw = self.rta_last_rx.is_some_and(|at| at.elapsed().as_secs_f32() < 0.5);
+        let offline_demo = !online && self.demo_running;
+        let peak = self.rta_bins_db.iter().copied().fold(-90.0_f32, f32::max);
+        if (!fresh_fft && !fresh_hw && !offline_demo) || !peak.is_finite() || peak < -60.0
+            || (online && !self.hw_link.can_write()) {
+            self.toast("Notch cancelado: RTA sem sinal recente suficiente; EQ preservado."); return;
+        }
+        let g = group;
         let band_count = Self::peq_band_count(g);
-        let peak_freq = if self.live_rta.active {
-            // Exact parabolic-interpolated FFT peak frequency from real USB / Mic audio!
-            self.rta_peak_freq_hz.clamp(80.0, 16000.0)
-        } else {
-            let mut best_bin = 32usize;
-            let mut best_val = -120.0_f32;
-            for (i, &val) in self.rta_bins_db.iter().enumerate().skip(10) {
-                if val > best_val {
-                    best_val = val;
-                    best_bin = i;
-                }
-            }
-            crate::dsp::norm_x_to_freq(best_bin as f32 / 63.0).clamp(120.0, 12000.0)
-        };
+        let best = self.rta_bins_db.iter().enumerate()
+            .max_by(|(_,a),(_,b)| a.total_cmp(b)).map(|(i,_)| i).unwrap_or(0);
+        let peak_freq = if fresh_fft { self.rta_peak_freq_hz }
+            else { crate::dsp::norm_x_to_freq(best as f32 / 63.0) };
+        if !peak_freq.is_finite() { return; }
+        let peak_freq = peak_freq.clamp(80.0, 16000.0);
+        self.push_undo("Notch assistido pelo pico do RTA");
         let target_band = band_count - 1;
         self.set_eq_enabled(g, ch, true);
         self.set_peq_band(
@@ -3352,6 +3550,9 @@ impl Axios24State {
 
     /// Applies a complete studio Channel Preset (HPF + 4-Band PEQ + Gate + Compressor)
     pub fn apply_channel_preset(&mut self, sel: SelectedChannel, preset: ChannelPreset) {
+        if matches!(sel, SelectedChannel::Dca(_)) {
+            self.toast("DCA não possui EQ/pré próprio. Nenhum canal foi alterado."); return;
+        }
         self.push_undo(format!("Preset {}", preset.label()));
         let (group, ch) = sel.group_and_index();
         let g = group.max(1).min(3);

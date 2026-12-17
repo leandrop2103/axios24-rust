@@ -10,6 +10,7 @@ pub const SAMPLE_RATE: u32 = 48000;
 /// Real-time FFT Spectrum Analysis result from live USB / Microphone audio input
 #[derive(Debug, Clone)]
 pub struct RtaSnapshot {
+    pub captured_at: Option<std::time::Instant>,
     pub bins_db: [f32; 64],
     pub peak_freq_hz: f32,
     pub peak_db: f32,
@@ -19,6 +20,7 @@ pub struct RtaSnapshot {
 impl Default for RtaSnapshot {
     fn default() -> Self {
         Self {
+            captured_at: None,
             bins_db: [-85.0; 64],
             peak_freq_hz: 1000.0,
             peak_db: -85.0,
@@ -164,6 +166,7 @@ pub fn compute_rta_from_pcm(samples: &[f32], sample_rate: u32) -> RtaSnapshot {
     }
 
     RtaSnapshot {
+        captured_at: Some(std::time::Instant::now()),
         bins_db,
         peak_freq_hz,
         peak_db,
