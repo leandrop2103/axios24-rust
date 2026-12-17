@@ -7,8 +7,12 @@ pub mod midi;
 pub mod model;
 pub mod multitrack;
 pub mod protocol;
+pub mod wire;
 pub mod ui;
 pub mod updater;
+
+#[cfg(test)]
+mod bug_regressions;
 
 use eframe::egui;
 use model::Axios24State;
@@ -182,6 +186,112 @@ fn main() -> eframe::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn fader_handle_stays_visible_at_both_extremes() {
+        use crate::ui::widgets::fader_track_geometry;
+        for height in [36.0, 64.0, 100.0, 200.0, 600.0] {
+            let (cap, top, travel) = fader_track_geometry(height);
+            assert!(travel > 0.0);
+            for norm in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                let center = top + travel * (1.0 - norm);
+                assert!(center - cap * 0.5 >= 2.0);
+                assert!(center + cap * 0.5 <= height - 2.0);
+            }
+        }
+    }
+
+    fn confirm_test_link(link: &mut crate::protocol::HardwareLink, tx: &std::sync::mpsc::Sender<crate::protocol::NetEvent>) {
+        tx.send(crate::protocol::NetEvent::DeviceDiscovered(crate::protocol::DiscoveredDevice {
+            name: "AX24E".into(), ip: "127.0.0.1".into(), fw_version: "AX24E.25.11.01.001".into(),
+        })).unwrap();
+        link.poll_events();
+        assert!(link.can_write());
+    }
+
+    #[test]
+    fn safety_transport_open_is_not_a_mixer_reply() {
+        use crate::protocol::*;
+        let (mut link, outgoing, incoming) = HardwareLink::test_channels();
+        incoming.send(NetEvent::TransportOpened("UDP".into())).unwrap();
+        assert!(!link.poll_events().iter().any(|ev| matches!(ev, NetEvent::Connected(_))));
+        link.send_param(0x4C, 1200);
+        assert!(outgoing.try_recv().is_err());
+        // Even valid telemetry cannot establish the firmware mapping.
+        incoming.send(NetEvent::ParamUpdates(vec![(2, 0xAAAA)])).unwrap();
+        assert!(link.poll_events().iter().any(|ev| matches!(ev, NetEvent::Connected(_))));
+        assert!(!link.can_write());
+        confirm_test_link(&mut link, &incoming);
+        link.send_param(0x4C, 1200);
+        assert_eq!(parse_frame(&outgoing.try_recv().unwrap()).unwrap().0, 0x03);
+        incoming.send(NetEvent::Error("lost".into())).unwrap();
+        link.poll_events();
+        link.send_frame(build_scene_op_frame(2, false));
+        assert!(outgoing.try_recv().is_err());
+    }
+
+    #[test]
+    fn safety_unknown_firmware_and_reconnect_block_writes() {
+        use crate::protocol::*;
+        assert!(FirmwareLayout::detect("AX24E", "future-version").is_none());
+        assert!(FirmwareLayout::detect("Other mixer", "25.11").is_none());
+        let (mut link, outgoing, incoming) = HardwareLink::test_channels();
+        confirm_test_link(&mut link, &incoming);
+        incoming.send(NetEvent::DeviceDiscovered(DiscoveredDevice {
+            name: "AX24E".into(), ip: "127.0.0.1".into(), fw_version: "unknown".into(),
+        })).unwrap();
+        link.poll_events();
+        link.send_param(0x4C, 1000);
+        assert!(outgoing.try_recv().is_err());
+        confirm_test_link(&mut link, &incoming);
+        incoming.send(NetEvent::TransportOpened("TCP reconnect".into())).unwrap();
+        link.poll_events();
+        assert!(!link.can_write());
+    }
+
+    #[test]
+    fn safety_import_scn_never_writes_to_live_mixer() {
+        use crate::model::{Axios24State, SelectedChannel};
+        use crate::protocol::*;
+        for official in [false, true] {
+            let mut state = Axios24State::new();
+            let (link, outgoing, incoming) = HardwareLink::test_channels();
+            state.hw_link = link;
+            confirm_test_link(&mut state.hw_link, &incoming);
+            let file = state.preset_bin_path.with_extension("scn");
+            let data = if official {
+                encode_official_scn(1, "Imported", &state.channel_names, &state.regs, FirmwareLayout::Ax24e2511)
+            } else { encode_scene_block(&state.regs).to_vec() };
+            std::fs::write(&file, data).unwrap();
+            state.import_scn_file(&file);
+            assert!(matches!(state.hw_link.mode, ConnectionMode::Demo));
+            state.set_channel_fader_db(SelectedChannel::Input(0), -20.0);
+            assert!(outgoing.try_iter().all(|frame| frame.is_empty()), "import must only disconnect, never send a scene or parameter");
+            std::fs::remove_file(file).unwrap();
+        }
+    }
+
+    #[test]
+    fn safety_live_recall_safe_blocks_hardware_recall() {
+        use crate::model::Axios24State;
+        use crate::protocol::*;
+        let mut state = Axios24State::new();
+        let (link, outgoing, incoming) = HardwareLink::test_channels();
+        state.hw_link = link;
+        confirm_test_link(&mut state.hw_link, &incoming);
+        state.recall_safe_channels[0] = true;
+        let before = state.regs;
+        state.recall_scene(1);
+        assert_eq!(state.regs, before);
+        assert_eq!(state.active_scene_idx, 0);
+        assert!(outgoing.try_recv().is_err());
+        state.recall_safe_channels[0] = false;
+        state.recall_scene(1);
+        assert_eq!(state.active_scene_idx, 1, "live recall must select the requested save slot");
+        let frames: Vec<_> = outgoing.try_iter().collect();
+        assert_eq!(frames.iter().filter(|f| parse_frame(f).unwrap().0 == 0x01).count(), 1);
+        assert!(!frames.iter().any(|f| parse_frame(f).unwrap().0 == 0x03));
+    }
+
     use crate::default_scene::DEFAULT_REGS;
     use crate::dsp::{eval_stages_db, hpf_lpf_stages, peq_band_biquad, FilterFamily, FilterSlope, PeqBandMode};
     use crate::protocol::{

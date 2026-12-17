@@ -5,6 +5,9 @@ mod default_scene;
 #[path = "../protocol.rs"]
 #[allow(dead_code)]
 mod protocol;
+#[path = "../wire.rs"]
+#[allow(dead_code)]
+mod wire;
 
 use default_scene::DEFAULT_REGS;
 use eframe::egui;

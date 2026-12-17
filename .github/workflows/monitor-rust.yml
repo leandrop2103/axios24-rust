@@ -1,0 +1,45 @@
+name: Rust monitor bridge
+on:
+  push:
+    branches: ['contrib/**']
+    paths: ['monitor-bridge/**', 'monitor-web/**', 'src/wire.rs', '.github/workflows/monitor-rust.yml']
+  pull_request:
+    branches: [main]
+    paths: ['monitor-bridge/**', 'monitor-web/**', 'src/wire.rs', '.github/workflows/monitor-rust.yml']
+  workflow_dispatch:
+jobs:
+  bridge:
+    strategy:
+      matrix:
+        os: [windows-latest, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: monitor-bridge -> target
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: cargo test --locked --manifest-path monitor-bridge/Cargo.toml
+      - run: cargo build --locked --release --manifest-path monitor-bridge/Cargo.toml
+      - run: python monitor-bridge/tests/http_contract.py --binary monitor-bridge/target/release/axios24-monitor${{ runner.os == 'Windows' && '.exe' || '' }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: node --check monitor-web/monitor.js
+      - run: node --check monitor-web/admin.js
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: monitor-lock-${{ matrix.os }}
+          path: monitor-bridge/Cargo.lock
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Windows'
+        with:
+          name: axios24-monitor-windows
+          path: monitor-bridge/target/release/axios24-monitor.exe
+          retention-days: 7

@@ -24,3 +24,5 @@ preset_backup.bin
 axios24_prefs.ini
 .DS_Store
 Thumbs.db
+
+/monitor-bridge/target/

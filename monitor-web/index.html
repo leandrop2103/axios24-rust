@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark"><title>Axios · Meu retorno</title>
+  <link rel="stylesheet" href="monitor.css">
+</head>
+<body>
+<main class="app">
+  <header class="header">
+    <div class="brand" aria-label="Axios Monitor"><span class="brand-mark">a</span><span>AXIOS <b>MONITOR</b></span></div>
+    <span class="demo"><i></i> DEMONSTRAÇÃO</span>
+    <button id="operator" class="operator">Operador <span aria-hidden="true">↗</span></button>
+  </header>
+  <section class="intro">
+    <div><p class="eyebrow">SEU ESPAÇO NA MIX</p><h1>Meu retorno<span>.</span></h1><p class="subtitle">Mais do que você precisa ouvir. No seu ritmo.</p></div>
+    <div class="assignment"><span class="headphones" aria-hidden="true">♫</span><div><small>RETORNO ATRIBUÍDO</small><strong>AUX 1 <span>· Vocal principal</span></strong></div></div>
+  </section>
+  <section class="workspace" aria-label="Mix do retorno demonstrativo">
+    <div class="mix-area">
+      <div class="toolbar"><div class="tabs" role="tablist" aria-label="Grupos de canais"></div><label class="search"><svg class="search-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 5 5"/></svg><input id="search" type="search" placeholder="Buscar canal" aria-label="Buscar canal"></label></div>
+      <div class="bank-info"><span id="bank-count"></span><div class="paging"><button id="prev" aria-label="Banco anterior">‹</button><button id="next" aria-label="Próximo banco">›</button></div></div>
+      <div id="channels" class="channels"></div><p id="empty" class="empty" hidden>Nenhum canal encontrado.</p>
+    </div>
+    <aside class="own-area" aria-label="Seu instrumento fixo"><div class="own-caption"><span class="pin" aria-hidden="true">◆</span> SEMPRE À MÃO</div><div id="own"></div></aside>
+  </section>
+  <footer class="footnote"><span>Os controles ajustam apenas os valores desta demonstração.</span><span>Sem conexão com a mesa <i></i></span></footer>
+</main>
+<dialog id="operator-dialog"><form method="dialog"><p class="eyebrow">PRÉVIA DE INTERFACE</p><h2>O músico tem o seu espaço.</h2><p>O operador poderá atribuir um AUX, organizar os canais e revogar o acesso de cada músico. Esse acesso ainda não está conectado nesta demonstração.</p><button class="close">Voltar à minha mix</button></form></dialog>
+<template id="channel-template"><article class="channel"><div class="channel-top"><span class="badge"></span><span class="source-kind"></span></div><h2 class="channel-name"></h2><div class="level-readout"><output></output><span>dB</span></div><div class="fader-space"><div class="scale" aria-hidden="true"><span>0</span><span>−6</span><span>−12</span><span>−20</span><span>−40</span><span>−∞</span></div><input class="fader" type="range" min="0" max="100" step="0.5"><div class="fader-line" aria-hidden="true"></div></div><div class="fine"><button class="minus" aria-label="Diminuir 1 dB">−</button><span>1 dB</span><button class="plus" aria-label="Aumentar 1 dB">+</button></div><button class="pause"><span class="pause-icon" aria-hidden="true">Ⅱ</span><span class="pause-text">Pausar envio</span></button></article></template>
+<script src="monitor.js" defer></script>
+</body></html>

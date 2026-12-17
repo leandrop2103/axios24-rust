@@ -1,4 +1,5 @@
 pub mod widgets;
+pub mod personal_monitor;
 
 use crate::dsp::{FilterFamily, FilterSlope, PeqBandMode, GEQ_LABELS};
 use crate::model::{
@@ -536,7 +537,7 @@ fn render_top_bar(
                         Color32::from_rgb(155, 89, 182),
                         Vec2::new(142.0, 20.0),
                     )
-                    .on_hover_text("Auto-Mixer (Dugan) ativo. Clique para desligar")
+                    .on_hover_text("AutoMix do áudio multitrack local ativo. Não controla a mesa física.")
                     .clicked()
                     {
                         state.automix_enabled = false;
@@ -1070,7 +1071,7 @@ fn render_mixer_workspace(ui: &mut Ui, state: &mut Axios24State) {
                             Color32::from_rgb(230, 126, 34),
                             Vec2::new(52.0, 20.0),
                         )
-                        .on_hover_text("Recall Safe: Protege este canal para não mudar ao carregar outra cena")
+                        .on_hover_text("Recall Safe offline: mantém o canal ao trocar cenas no app. Com a mesa conectada, bloqueia a troca de cena.")
                         .clicked()
                         {
                             state.recall_safe_channels[flat_id_safe] = !is_safe;
@@ -1191,7 +1192,7 @@ fn render_mixer_workspace(ui: &mut Ui, state: &mut Axios24State) {
                             let am = state.automix_channels[ch];
                             if draw_pill_button(
                                 ui,
-                                if am { "AUTOMIX ON" } else { "AUTOMIX" },
+                                if am { "AUTOMIX ON" } else { "AUTOMIX LOCAL" },
                                 am,
                                 Color32::from_rgb(155, 89, 182),
                                 Vec2::new(78.0, 20.0),
@@ -1201,7 +1202,12 @@ fn render_mixer_workspace(ui: &mut Ui, state: &mut Axios24State) {
                             {
                                 state.automix_channels[ch] = !am;
                                 if !am {
-                                    state.automix_enabled = true;
+                                    if matches!(state.hw_link.mode, ConnectionMode::Demo) {
+                                        state.automix_enabled = true;
+                                        state.toast("AutoMix local: somente áudio multitrack do computador.");
+                                    } else {
+                                        state.toast("AutoMix físico indisponível até validação no hardware.");
+                                    }
                                 }
                             }
                         }
@@ -1631,6 +1637,13 @@ fn render_edit_channel_page(ui: &mut Ui, state: &mut Axios24State) {
     let flat_id = sel.flat_id();
     let meter_db = state.channel_meters_db[flat_id];
 
+    if group == 2 || group == 4 {
+        ui.label("FX/DCA: pré-amplificador e dinâmica de entrada não se aplicam a este destino.");
+        if group == 2 && ui.button("Abrir EQ do FX selecionado").clicked() {
+            state.top_tab = TopNavTab::PeqGeq;
+        }
+        return;
+    }
     ui.columns(3, |cols| {
         // Column 0: Preamp, Gate & Recording Routing
         Frame::NONE
@@ -1842,6 +1855,7 @@ fn render_edit_channel_page(ui: &mut Ui, state: &mut Axios24State) {
                     ui.add_space(6.0);
                 }
 
+                if group == 1 {
                 ui.label(
                     RichText::new("NOISE GATE")
                         .size(12.5)
@@ -1930,6 +1944,7 @@ fn render_edit_channel_page(ui: &mut Ui, state: &mut Axios24State) {
                     }
                 });
 
+                }
                 ui.separator();
                 ui.label(
                     RichText::new("GRUPOS DCA & MUTE DESTE CANAL")
@@ -1954,6 +1969,7 @@ fn render_edit_channel_page(ui: &mut Ui, state: &mut Axios24State) {
                         }
                     }
                 });
+                ui.add_space(2.0);
                 ui.horizontal(|ui| {
                     ui.label("MUTE:");
                     for mg in 0..4 {
@@ -2107,6 +2123,11 @@ fn render_edit_channel_page(ui: &mut Ui, state: &mut Axios24State) {
             .inner_margin(Margin::same(10))
             .stroke(Stroke::new(1.0_f32, Color32::from_rgb(38, 49, 68)))
             .show(&mut cols[2], |ui| {
+                if group != 1 {
+                    ui.label("Mandadas de entrada não se aplicam a esta saída.");
+                    return;
+                }
+
                 ui.heading(
                     RichText::new("3. MANDADAS AUX 1-8, FX 1-2 & L/R")
                         .size(14.0)
@@ -2148,6 +2169,9 @@ fn render_edit_channel_page(ui: &mut Ui, state: &mut Axios24State) {
                 });
                 ui.add_space(3.0);
                 for aux in 0..8 {
+                    if aux > 0 {
+                        ui.add_space(2.0);
+                    }
                     ui.horizontal(|ui| {
                         let pre = state.input_aux_pre_fader(in_ch, aux);
                         if draw_pill_button(
@@ -2206,6 +2230,9 @@ fn render_edit_channel_page(ui: &mut Ui, state: &mut Axios24State) {
 fn render_peq_geq_page(ui: &mut Ui, state: &mut Axios24State) {
     let sel = state.selected_channel;
     let (group, ch) = sel.group_and_index();
+    if group == 4 {
+        ui.label("DCA não possui equalizador próprio."); return;
+    }
     let eq_group = group.max(1).min(3);
     let eq_ch = if group == 4 { 0 } else { ch };
 
@@ -4931,7 +4958,6 @@ fn render_lock_screen(ctx: &egui::Context, state: &mut Axios24State) {
                     || ui.input(|i| i.key_pressed(egui::Key::Enter))
                 {
                     if state.lock_password_input == state.stored_password
-                        || state.lock_password_input == "1234"
                     {
                         state.console_locked = false;
                         state.lock_password_input.clear();
@@ -4943,91 +4969,7 @@ fn render_lock_screen(ctx: &egui::Context, state: &mut Axios24State) {
         });
 }
 
-fn render_personal_monitor_screen(ctx: &egui::Context, state: &mut Axios24State) {
-    let aux = state.more_me_aux.min(7);
-    egui::CentralPanel::default()
-        .frame(Frame::NONE.fill(Color32::from_rgb(10, 15, 24)))
-        .show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.heading(
-                    RichText::new(format!(
-                        "\u{f025} MODO MONITOR PESSOAL (TRAVADO) — AUX {}",
-                        aux + 1
-                    ))
-                    .size(18.0)
-                    .strong()
-                    .color(Color32::from_rgb(26, 218, 176)),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("\u{f09c} Sair do Modo Fone").clicked() {
-                        if state.lock_password_input == state.stored_password
-                            || state.lock_password_input == "1234"
-                        {
-                            state.personal_monitor_locked = false;
-                            state.lock_password_input.clear();
-                        } else {
-                            state.toast("Digite a senha da console (padrão 1234) para sair!");
-                        }
-                    }
-                    ui.add_sized(
-                        [130.0, 24.0],
-                        egui::TextEdit::singleline(&mut state.lock_password_input)
-                            .password(true)
-                            .hint_text("Senha (1234)"),
-                    );
-                });
-            });
-            ui.label(
-                RichText::new("Modo seguro para músicos/operador de monitor: apenas os volumes enviados para este AUX podem ser ajustados.")
-                    .size(12.0)
-                    .color(Color32::from_rgb(150, 170, 195)),
-            );
-            ui.separator();
-
-            ScrollArea::vertical().id_salt("personal_mon_scroll").show(ui, |ui| {
-                ui.columns(2, |cols| {
-                    for ch in 0..25 {
-                        let c = &mut cols[if ch < 13 { 0 } else { 1 }];
-                        let sel = SelectedChannel::Input(ch);
-                        let mut db = state.input_aux_send_db(ch, aux);
-                        let lbl = format_fader_db(db);
-                        c.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(format!("{:<14}", state.channel_name(sel)))
-                                    .monospace()
-                                    .strong(),
-                            );
-                            if ui
-                                .add(egui::Slider::new(&mut db, -120.0..=10.0).text(lbl))
-                                .changed()
-                            {
-                                state.set_input_aux_send_db(ch, aux, db);
-                            }
-                        });
-                    }
-                    for fx in 0..2 {
-                        let c = &mut cols[1];
-                        let mut db = state.fx_aux_send_db(fx, aux);
-                        let lbl = format_fader_db(db);
-                        c.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(format!("{:<14}", format!("FX {}", fx + 1)))
-                                    .monospace()
-                                    .strong()
-                                    .color(Color32::from_rgb(233, 30, 99)),
-                            );
-                            if ui
-                                .add(egui::Slider::new(&mut db, -120.0..=0.0).text(lbl))
-                                .changed()
-                            {
-                                state.set_fx_aux_send_db(fx, aux, db);
-                            }
-                        });
-                    }
-                });
-            });
-        });
-}
+fn render_personal_monitor_screen(ctx: &egui::Context, state: &mut Axios24State) { personal_monitor::render(ctx, state); }
 
 fn render_update_modal(ctx: &egui::Context, state: &mut Axios24State) {
     let Some(info) = state.update_info.clone() else {
