@@ -5,7 +5,7 @@ use std::net::{SocketAddr, TcpStream, UdpSocket};
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const SCENE_BLOCK_SIZE: usize = 0x3000;
 pub const PRESET_BIN_SIZE: usize = SCENE_BLOCK_SIZE * 16; // 0x30000 = 196,608 bytes
@@ -110,7 +110,7 @@ impl FirmwareLayout {
     /// Best-effort detection from the KV discovery reply (`DEVNAME=` / `FW_VER=`)
     pub fn detect(dev_name: &str, fw_version: &str) -> Option<FirmwareLayout> {
         let s = format!("{} {}", dev_name, fw_version).to_ascii_uppercase();
-        if s.contains("AX24E") || s.contains("AXIOS24E") || s.contains("25.11") {
+        if (s.contains("AX24E") || s.contains("AXIOS24E")) && s.contains("25.11.01.001") {
             Some(FirmwareLayout::Ax24e2511)
         } else if s.contains("1.0.25.0328") {
             Some(FirmwareLayout::Legacy)
@@ -242,9 +242,11 @@ pub fn encode_scene_block(regs: &[u16; NUM_REGS]) -> Vec<u8> {
 
 /// Decodes a 0x3000-byte scene block into registers, verifying CRC-16
 pub fn decode_scene_block(block: &[u8]) -> Option<[u16; NUM_REGS]> {
-    if block.len() < SCENE_BLOCK_SIZE {
+    if block.len() != SCENE_BLOCK_SIZE {
         return None;
     }
+    let expected = u16::from_le_bytes([block[0x2FFE], block[0x2FFF]]);
+    if crc16_axios(&block[..0x2FFE]) != expected { return None; }
     let mut regs = [0u16; NUM_REGS];
     for i in 0..NUM_REGS {
         regs[i] = u16::from_le_bytes([block[i * 2], block[i * 2 + 1]]);
@@ -253,35 +255,56 @@ pub fn decode_scene_block(block: &[u8]) -> Option<[u16; NUM_REGS]> {
 }
 
 /// Loads or initializes `preset.bin` (16 scenes * 0x3000 bytes = 0x30000 bytes) exactly like fcn.0045ed90
-pub fn load_or_create_preset_bin(path: &Path) -> Vec<[u16; NUM_REGS]> {
-    if let Ok(data) = fs::read(path) {
-        if data.len() == PRESET_BIN_SIZE {
-            let mut scenes = Vec::with_capacity(16);
-            for s in 0..16 {
-                let start = s * SCENE_BLOCK_SIZE;
-                let end = start + SCENE_BLOCK_SIZE;
-                if let Some(regs) = decode_scene_block(&data[start..end]) {
-                    scenes.push(regs);
-                } else {
-                    scenes.push(DEFAULT_REGS);
-                }
-            }
-            return scenes;
+pub fn load_or_create_preset_bin(path: &Path) -> std::io::Result<Vec<[u16; NUM_REGS]>> {
+    match fs::read(path) {
+        Ok(data) => decode_preset(&data),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let scenes = vec![DEFAULT_REGS; 16];
+            save_preset_bin(path, &scenes)?;
+            Ok(scenes)
         }
+        Err(e) => Err(e),
     }
-    let scenes = vec![DEFAULT_REGS; 16];
-    let _ = save_preset_bin(path, &scenes);
-    scenes
 }
 
-/// Saves all 16 scenes to `preset.bin` (0x30000 bytes)
+fn decode_preset(data: &[u8]) -> std::io::Result<Vec<[u16; NUM_REGS]>> {
+    let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidData,
+        "preset.bin inválido; o arquivo original foi preservado");
+    if data.len() != PRESET_BIN_SIZE { return Err(invalid()); }
+    data.chunks_exact(SCENE_BLOCK_SIZE)
+        .map(|block| decode_scene_block(block).ok_or_else(invalid)).collect()
+}
+
+/// Write beside the destination and replace it only after the complete file is flushed.
+pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let suffix = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp-{}-{}", std::process::id(), suffix));
+    let result = (|| {
+        let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        file.write_all(data)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, path)
+    })();
+    if result.is_err() { let _ = fs::remove_file(&tmp); }
+    result
+}
+
 pub fn save_preset_bin(path: &Path, scenes: &[[u16; NUM_REGS]]) -> std::io::Result<()> {
-    let mut full = Vec::with_capacity(PRESET_BIN_SIZE);
-    for i in 0..16 {
-        let regs = scenes.get(i).unwrap_or(&DEFAULT_REGS);
-        full.extend_from_slice(&encode_scene_block(regs));
+    if scenes.len() != 16 {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "São necessárias 16 cenas"));
     }
-    fs::write(path, full)
+    match fs::read(path) {
+        Ok(existing) => {
+            decode_preset(&existing)?;
+            write_atomic(&path.with_extension("bin.bak"), &existing)?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let full: Vec<u8> = scenes.iter().flat_map(encode_scene_block).collect();
+    write_atomic(path, &full)
 }
 
 /// Official Axios24New.exe 128-byte repeating XOR key for `.scn` files (extracted from .rdata 0x672c80)
@@ -296,167 +319,95 @@ const SCN_XOR_KEY: [u8; 128] = [
     0xb2, 0xe5, 0x5d, 0xeb, 0x69, 0x6c, 0x57, 0x04, 0xa4, 0x5f, 0x2a, 0x21, 0xa9, 0x11, 0x68, 0xa2,
 ];
 
+#[derive(Debug, Clone)]
 pub struct OfficialSceneFile {
     pub name: String,
     pub text: Vec<String>,
     pub regs: [u16; NUM_REGS],
+    pub layout: FirmwareLayout,
+    pub device_regs: Vec<u16>,
+    pub document: serde_json::Value,
 }
 
-fn extract_json_string(src: &str, key: &str) -> Option<String> {
-    let pat = format!("\"{}\":\"", key);
-    let start = src.find(&pat)? + pat.len();
-    let mut out = String::new();
-    let mut escaped = false;
-    for ch in src[start..].chars() {
-        if escaped {
-            out.push(ch);
-            escaped = false;
-        } else if ch == '\\' {
-            escaped = true;
-        } else if ch == '"' {
-            return Some(out);
-        } else {
-            out.push(ch);
-        }
-    }
-    None
-}
-
-fn extract_json_string_array(src: &str, key: &str) -> Vec<String> {
-    let pat = format!("\"{}\":[", key);
-    let Some(pos) = src.find(&pat) else {
-        return Vec::new();
-    };
-    let rest = &src[pos + pat.len()..];
-    let mut items = Vec::new();
-    let mut chars = rest.chars().peekable();
-    while let Some(&c) = chars.peek() {
-        if c == ']' {
-            break;
-        }
-        if c == '"' {
-            chars.next();
-            let mut s = String::new();
-            let mut esc = false;
-            for ch in chars.by_ref() {
-                if esc {
-                    s.push(ch);
-                    esc = false;
-                } else if ch == '\\' {
-                    esc = true;
-                } else if ch == '"' {
-                    break;
-                } else {
-                    s.push(ch);
-                }
-            }
-            items.push(s);
-        } else {
-            chars.next();
-        }
-    }
-    items
-}
-
-/// Decodes an official Duonn `axios24new.exe` `.scn` file (128-byte XOR + JSON with `data` hex pairs)
 pub fn decode_official_scn(bytes: &[u8]) -> Option<OfficialSceneFile> {
-    let decrypted: Vec<u8> = bytes
-        .iter()
-        .enumerate()
-        .map(|(i, &b)| b ^ SCN_XOR_KEY[i % SCN_XOR_KEY.len()])
-        .collect();
-    let json_str = std::str::from_utf8(&decrypted).ok()?;
-    if !json_str.trim_start().starts_with('{') {
-        return None;
-    }
-
-    let data_hex = extract_json_string(json_str, "data")?;
-    if data_hex.len() < 8 {
-        return None;
-    }
-
-    let hex_bytes = data_hex.as_bytes();
-    let mut pairs: Vec<(u16, u16)> = Vec::with_capacity(hex_bytes.len() / 8);
-    let mut i = 0;
-    while i + 8 <= hex_bytes.len() {
-        let reg_str = std::str::from_utf8(&hex_bytes[i..i + 4]).ok()?;
-        let val_str = std::str::from_utf8(&hex_bytes[i + 4..i + 8]).ok()?;
-        if let (Ok(reg), Ok(val)) = (u16::from_str_radix(reg_str, 16), u16::from_str_radix(val_str, 16)) {
-            pairs.push((reg, val));
-        }
-        i += 8;
-    }
-    // Scenes saved by AX24E 25.11 contain 3518 registers (indices above legacy 0xD54)
-    let layout = if pairs.iter().any(|&(r, _)| r as usize >= NUM_REGS) {
-        FirmwareLayout::Ax24e2511
-    } else {
-        FirmwareLayout::Legacy
+    if bytes.len() > 1_000_000 { return None; }
+    let decrypted: Vec<u8> = bytes.iter().enumerate()
+        .map(|(i, b)| b ^ SCN_XOR_KEY[i % SCN_XOR_KEY.len()]).collect();
+    let document: serde_json::Value = serde_json::from_slice(&decrypted).ok()?;
+    if document.get("code")?.as_str()? != "0xE001"
+        || document.get("type")?.as_str()? != "0x21"
+        || document.get("magic")?.as_u64()? != 28581 { return None; }
+    let scenes = document.get("scenes")?.as_array()?;
+    if scenes.len() != 1 { return None; }
+    let scene = &scenes[0];
+    if scene.get("magic")?.as_u64()? != 584
+        || !(1..=16).contains(&scene.get("num")?.as_u64()?) { return None; }
+    let name = scene.get("name")?.as_str()?.to_owned();
+    let text: Vec<String> = scene.get("text")?.as_array()?.iter()
+        .map(|v| v.as_str().map(str::to_owned)).collect::<Option<_>>()?;
+    if text.len() > 60 { return None; }
+    let hex = scene.get("data")?.as_str()?;
+    let layout = match hex.len() {
+        n if n == NUM_REGS * 8 => FirmwareLayout::Legacy,
+        n if n == AX24E_NUM_REGS * 8 => FirmwareLayout::Ax24e2511,
+        _ => return None,
     };
+    let mut device_regs = vec![0u16; layout.num_regs()];
+    let mut seen = vec![false; device_regs.len()];
+    for pair in hex.as_bytes().chunks_exact(8) {
+        let reg = usize::from_str_radix(std::str::from_utf8(&pair[..4]).ok()?, 16).ok()?;
+        let val = u16::from_str_radix(std::str::from_utf8(&pair[4..]).ok()?, 16).ok()?;
+        if reg >= seen.len() || seen[reg] { return None; }
+        seen[reg] = true;
+        device_regs[reg] = val;
+    }
+    if seen.iter().any(|v| !v) { return None; }
     let mut regs = DEFAULT_REGS;
-    let mut parsed_count = 0usize;
-    for (reg, val) in pairs {
-        if let Some(r) = layout.from_device(reg) {
-            regs[r as usize] = val;
-            parsed_count += 1;
-        }
+    for (reg, &val) in device_regs.iter().enumerate() {
+        if let Some(r) = layout.from_device(reg as u16) { regs[r as usize] = val; }
     }
-    if parsed_count < 100 {
-        return None;
-    }
-
-    let name = extract_json_string(json_str, "name").unwrap_or_else(|| "Imported".to_string());
-    let text = extract_json_string_array(json_str, "text");
-
-    Some(OfficialSceneFile { name, text, regs })
+    Some(OfficialSceneFile { name, text, regs, layout, device_regs, document })
 }
 
-/// Encodes a scene into the official Duonn `axios24new.exe` `.scn` format (compatible with original software)
 pub fn encode_official_scn(
-    scene_num: usize,
-    scene_name: &str,
-    channel_names: &[String; 60],
-    regs: &[u16; NUM_REGS],
-    layout: FirmwareLayout,
+    scene_num: usize, scene_name: &str, channel_names: &[String; 60],
+    regs: &[u16; NUM_REGS], layout: FirmwareLayout,
+) -> Vec<u8> {
+    encode_official_scn_preserving(scene_num, scene_name, channel_names, regs, layout, None)
+}
+
+/// Retain all unknown firmware registers and JSON metadata from the imported source.
+pub fn encode_official_scn_preserving(
+    scene_num: usize, scene_name: &str, channel_names: &[String; 60],
+    regs: &[u16; NUM_REGS], layout: FirmwareLayout, source: Option<&OfficialSceneFile>,
 ) -> Vec<u8> {
     use std::fmt::Write;
-    let n = layout.num_regs();
-    // Fill a full device-layout image; initialize 1-to-1 I/O channel mapping (0xB2F..0xB52) for AX24E
-    let mut dev = vec![0u16; n];
-    if matches!(layout, FirmwareLayout::Ax24e2511) {
-        for i in 0..26 {
-            dev[0xB2F + i] = (i + 1) as u16;
+    let layout = source.map(|s| s.layout).unwrap_or(layout);
+    let mut dev = source.map(|s| s.device_regs.clone()).unwrap_or_else(|| {
+        let mut d = vec![0u16; layout.num_regs()];
+        if layout == FirmwareLayout::Ax24e2511 {
+            for i in 0..26 { d[0xB2F + i] = (i + 1) as u16; }
+            for i in 0..10 { d[0xB49 + i] = (i + 1) as u16; }
         }
-        for i in 0..10 {
-            dev[0xB49 + i] = (i + 1) as u16;
-        }
-    }
+        d
+    });
     for (r, &v) in regs.iter().enumerate() {
         let d = layout.to_device(r as u16) as usize;
-        if d < n {
-            dev[d] = v;
-        }
+        if d < dev.len() && source.is_none_or(|s| s.regs[r] != v) { dev[d] = v; }
     }
-    let mut data_hex = String::with_capacity(n * 8);
-    for (r, &v) in dev.iter().enumerate() {
-        let _ = write!(data_hex, "{:04X}{:04X}", r, v);
-    }
-    let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
-    let text_json: Vec<String> = channel_names
-        .iter()
-        .map(|s| format!("\"{}\"", esc(s)))
-        .collect();
-    let json = format!(
-        "{{\"code\":\"0xE001\",\"type\":\"0x21\",\"magic\":28581,\"scenes\":[{{\"num\":{},\"name\":\"{}\",\"text\":[{}],\"data\":\"{}\",\"magic\":584}}]}}",
-        scene_num,
-        esc(scene_name),
-        text_json.join(","),
-        data_hex
-    );
-    json.as_bytes()
-        .iter()
-        .enumerate()
-        .map(|(i, &b)| b ^ SCN_XOR_KEY[i % SCN_XOR_KEY.len()])
-        .collect()
+    let mut data = String::with_capacity(dev.len() * 8);
+    for (r, v) in dev.iter().enumerate() { let _ = write!(data, "{:04X}{:04X}", r, v); }
+    let mut json = source.map(|s| s.document.clone()).unwrap_or_else(|| serde_json::json!({
+        "code":"0xE001", "type":"0x21", "magic":28581,
+        "scenes":[{"num":1,"name":"","text":[],"data":"","magic":584}]
+    }));
+    let scene = &mut json["scenes"][0];
+    scene["num"] = serde_json::json!(scene_num.clamp(1,16));
+    scene["name"] = serde_json::json!(scene_name);
+    scene["text"] = serde_json::json!(channel_names.as_slice());
+    scene["data"] = serde_json::json!(data);
+    let bytes = serde_json::to_vec(&json).expect("JSON value serializes");
+    bytes.iter().enumerate().map(|(i,b)| b ^ SCN_XOR_KEY[i % SCN_XOR_KEY.len()]).collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -493,6 +444,7 @@ pub enum NetEvent {
     RtaLevels(Vec<u8>),
     DeviceDiscovered(DiscoveredDevice),
     Connected(String),
+    TransportOpened(String),
     Error(String),
 }
 
@@ -501,6 +453,8 @@ pub struct HardwareLink {
     pub firmware_layout: FirmwareLayout,
     tx_out: Option<Sender<Vec<u8>>>,
     rx_in: Option<Receiver<NetEvent>>,
+    last_reply: Option<Instant>,
+    firmware_confirmed: bool,
 }
 
 impl Default for HardwareLink {
@@ -510,11 +464,23 @@ impl Default for HardwareLink {
             firmware_layout: FirmwareLayout::Ax24e2511,
             tx_out: None,
             rx_in: None,
+            last_reply: None,
+            firmware_confirmed: false,
         }
     }
 }
 
 impl HardwareLink {
+    #[cfg(test)]
+    pub fn test_channels() -> (Self, Receiver<Vec<u8>>, Sender<NetEvent>) {
+        let (tx_out, rx_out) = mpsc::channel();
+        let (tx_in, rx_in) = mpsc::channel();
+        (Self {
+            mode: ConnectionMode::Udp { ip: "127.0.0.1".into(), port: 8086 },
+            tx_out: Some(tx_out), rx_in: Some(rx_in), ..Self::default()
+        }, rx_out, tx_in)
+    }
+
     pub fn connect(&mut self, mode: ConnectionMode) {
         self.disconnect();
         self.mode = mode.clone();
@@ -544,9 +510,10 @@ impl HardwareLink {
                             let rta_poll = build_frame(0x46, &[0x00, 0x1F]);
                             // Immediately send official discovery + heartbeat + VU poll so mixer & firewall register this UDP session
                             let _ = s.send_to(&discover_pkt, &target);
+                            let _ = s.send_to(&build_kv_frame("DEVNAME=\nFW_VER=\n", false), &target);
                             let _ = s.send_to(&keepalive, &target);
                             let _ = s.send_to(&vu_poll, &target);
-                            let _ = tx_in.send(NetEvent::Connected(format!(
+                            let _ = tx_in.send(NetEvent::TransportOpened(format!(
                                 "UDP {} (Keep-Alive Ativo)",
                                 target
                             )));
@@ -572,11 +539,12 @@ impl HardwareLink {
                                 let mut got_any = false;
                                 for _ in 0..32 {
                                     match s.recv_from(&mut buf) {
-                                        Ok((n, src)) => {
+                                        Ok((n, src)) if src.to_string() == target => {
                                             handle_incoming_bytes(&buf[..n], Some(src), &tx_in);
                                             got_any = true;
                                             let _ = s.set_read_timeout(Some(Duration::from_millis(1)));
                                         }
+                                        Ok(_) => continue,
                                         Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => continue,
                                         Err(_) => break,
                                     }
@@ -593,6 +561,7 @@ impl HardwareLink {
                                 // Send UDP heartbeat every ~2.5s to keep Wi-Fi/Router NAT alive
                                 if ticks % 160 == 0 {
                                     let _ = s.send_to(&keepalive, &target);
+                                let _ = s.send_to(&build_kv_frame("DEVNAME=\nFW_VER=\n", false), &target);
                                 }
                             }
                         }
@@ -627,7 +596,7 @@ impl HardwareLink {
                                 let _ = stream.set_nodelay(true);
                                 let _ = stream.write_all(&keepalive);
                                 let _ = stream.write_all(&vu_poll);
-                                let _ = tx_in.send(NetEvent::Connected(format!(
+                                let _ = tx_in.send(NetEvent::TransportOpened(format!(
                                     "TCP {} (Auto-Reconnect Ativo)",
                                     target
                                 )));
@@ -685,7 +654,7 @@ impl HardwareLink {
                                                 let frame: Vec<u8> = acc[..total].to_vec();
                                                 if parse_frame(&frame).is_some() {
                                                     acc.drain(0..total);
-                                                    handle_incoming_bytes(&frame, None, &tx_in);
+                                                    handle_incoming_bytes(&frame, Some(sock_addr), &tx_in);
                                                 } else {
                                                     acc.remove(0);
                                                 }
@@ -743,10 +712,12 @@ impl HardwareLink {
                         .open()
                     {
                         Ok(mut port) => {
+                            let identify = build_kv_frame("DEVNAME=\nFW_VER=\n", false);
+                            let _ = port.write_all(&identify);
                             let vu_poll = build_param_read_frame(&VU_METER_REGS);
                             let rta_poll = build_frame(0x46, &[0x00, 0x1F]);
                             let _ = port.write_all(&vu_poll);
-                            let _ = tx_in.send(NetEvent::Connected(format!(
+                            let _ = tx_in.send(NetEvent::TransportOpened(format!(
                                 "Serial {} @ {}",
                                 port_name, baud
                             )));
@@ -811,6 +782,9 @@ impl HardwareLink {
                                 if sent_this_tick == 0 && ticks % 15 == 0 {
                                     let _ = port.write_all(&rta_poll);
                                 }
+                                if ticks % 125 == 0 {
+                                    let _ = port.write_all(&identify);
+                                }
                             }
                         }
                         Err(e) => {
@@ -829,9 +803,23 @@ impl HardwareLink {
         }
         self.rx_in = None;
         self.mode = ConnectionMode::Demo;
+        self.last_reply = None;
+        self.firmware_confirmed = false;
+    }
+
+    /// Writes require a recent reply and an explicitly recognized firmware layout.
+    pub fn can_write(&self) -> bool {
+        !matches!(self.mode, ConnectionMode::Demo)
+            && self.firmware_confirmed
+            && self.last_reply.is_some_and(|t| t.elapsed() < Duration::from_millis(4500))
     }
 
     pub fn send_frame(&self, frame: Vec<u8>) {
+        let Some((cmd, _)) = parse_frame(&frame) else { return; };
+        let read_only = matches!(cmd, 0x00 | 0x04 | 0x06 | 0x2E | 0x39 | 0x46);
+        if !read_only && !self.can_write() {
+            return;
+        }
         if let Some(tx) = &self.tx_out {
             let _ = tx.send(frame);
         }
@@ -869,8 +857,8 @@ impl HardwareLink {
             return;
         }
         let mut batch = Vec::with_capacity(32);
-        for idx in 0..NUM_REGS {
-            batch.push(self.firmware_layout.to_device(idx as u16));
+        for idx in 0..self.firmware_layout.num_regs() {
+            batch.push(idx as u16);
             if batch.len() == 32 {
                 self.send_frame(build_param_read_frame(&batch));
                 batch.clear();
@@ -889,10 +877,30 @@ impl HardwareLink {
         }
     }
 
-    pub fn poll_events(&self) -> Vec<NetEvent> {
+    pub fn poll_events(&mut self) -> Vec<NetEvent> {
         let mut events = Vec::new();
         if let Some(rx) = &self.rx_in {
             while let Ok(ev) = rx.try_recv() {
+                match &ev {
+                    NetEvent::TransportOpened(_) | NetEvent::Error(_) => {
+                        self.last_reply = None;
+                        self.firmware_confirmed = false;
+                    }
+                    NetEvent::Connected(_) => {}
+                    _ => {
+                        if let NetEvent::DeviceDiscovered(dev) = &ev {
+                            self.firmware_confirmed = false;
+                            if let Some(layout) = FirmwareLayout::detect(&dev.name, &dev.fw_version) {
+                                self.firmware_layout = layout;
+                                self.firmware_confirmed = true;
+                            }
+                        }
+                        if self.last_reply.is_none() {
+                            events.push(NetEvent::Connected(self.mode.label()));
+                        }
+                        self.last_reply = Some(Instant::now());
+                    }
+                }
                 events.push(ev);
             }
         }
@@ -985,10 +993,10 @@ fn handle_incoming_bytes(data: &[u8], src: Option<SocketAddr>, tx: &Sender<NetEv
             }
             // Discovery / KV info response (opcode 0x00 binary or 0x39 KV text)
             0x39 | 0x00 => {
-                if let (Some(addr), Some((name, fw))) = (src, parse_discovery_reply(cmd, payload)) {
+                if let Some((name, fw)) = parse_discovery_reply(cmd, payload) {
                     let _ = tx.send(NetEvent::DeviceDiscovered(DiscoveredDevice {
                         name,
-                        ip: addr.ip().to_string(),
+                        ip: src.map(|addr| addr.ip().to_string()).unwrap_or_default(),
                         fw_version: fw,
                     }));
                 }
@@ -1134,6 +1142,47 @@ pub fn probe_udp_devices() -> Vec<DiscoveredDevice> {
         }
     }
     found
+}
+
+#[cfg(test)]
+mod scene_regressions {
+    use super::*;
+    fn xor(bytes: &[u8]) -> Vec<u8> {
+        bytes.iter().enumerate().map(|(i, b)| b ^ SCN_XOR_KEY[i % SCN_XOR_KEY.len()]).collect()
+    }
+
+    #[test]
+    fn incomplete_scene_is_rejected() {
+        let json = format!("{{\"name\":\"Broken\",\"data\":\"{}\"}}", "00000001".repeat(100));
+        assert!(decode_official_scn(&xor(json.as_bytes())).is_none());
+
+    }
+
+    #[test]
+    fn duplicate_and_invalid_registers_are_rejected() {
+        let names = std::array::from_fn(|i| format!("CH{i}"));
+        let bytes = encode_official_scn(1, "Valid", &names, &DEFAULT_REGS, FirmwareLayout::Legacy);
+        let mut doc: serde_json::Value = serde_json::from_slice(&xor(&bytes)).unwrap();
+        doc["scenes"][0]["data"] = serde_json::json!("00000001".repeat(NUM_REGS));
+        assert!(decode_official_scn(&xor(&serde_json::to_vec(&doc).unwrap())).is_none());
+        doc["scenes"][0]["data"] = serde_json::json!("ZZZZ0001".repeat(NUM_REGS));
+        assert!(decode_official_scn(&xor(&serde_json::to_vec(&doc).unwrap())).is_none());
+    }
+
+    #[test]
+    fn custom_routing_survives_scene_roundtrip() {
+        let names = std::array::from_fn(|i| format!("CH{i}"));
+        let encoded = encode_official_scn(1, "Route", &names, &DEFAULT_REGS, FirmwareLayout::Ax24e2511);
+        let original_json = String::from_utf8(xor(&encoded)).unwrap();
+        assert!(original_json.contains("0B2F0001"));
+        let custom_json = original_json.replacen("0B2F0001", "0B2F000A", 1);
+        let imported = decode_official_scn(&xor(custom_json.as_bytes())).unwrap();
+        let exported = encode_official_scn_preserving(1, &imported.name, &names, &imported.regs, FirmwareLayout::Ax24e2511, Some(&imported));
+        let result = String::from_utf8(xor(&exported)).unwrap();
+        assert!(result.contains("0B2F000A"));
+        let restored = decode_official_scn(&exported).unwrap();
+        assert_eq!(restored.device_regs, imported.device_regs);
+    }
 }
 
 /// Lists available serial ports on the system

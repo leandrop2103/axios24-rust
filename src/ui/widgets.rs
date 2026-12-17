@@ -989,7 +989,7 @@ pub fn draw_rotary_knob(
     accent: Color32,
     diameter: f32,
 ) -> bool {
-    let total_size = Vec2::new(diameter + 18.0, diameter + 30.0);
+    let total_size = Vec2::new(diameter + 18.0, diameter + 32.0);
     let (rect, resp) = ui.allocate_exact_size(total_size, Sense::click_and_drag());
     let mut changed = false;
 
@@ -1015,8 +1015,9 @@ pub fn draw_rotary_knob(
     }
 
     let painter = ui.painter_at(rect);
-    let center = Pos2::new(rect.center().x, rect.top() + 13.0 + diameter * 0.5);
-    let radius = diameter * 0.44;
+    let center = Pos2::new(rect.center().x, rect.top() + 15.0 + diameter * 0.5);
+    // Preserve the hit target while adding space between the label and the arc.
+    let radius = (diameter * 0.44 - 2.0).max(4.0);
 
     // Top label
     painter.text(
@@ -1115,6 +1116,14 @@ pub fn fader_norm_to_db(norm: f32, max_db: f32) -> f32 {
     }
 }
 
+/// Cap height, end padding and travel, keeping the full handle inside its widget.
+pub fn fader_track_geometry(height: f32) -> (f32, f32, f32) {
+    let h = height.max(36.0);
+    let cap_h = ((h - 20.0) * 0.16).clamp(18.0, 30.0);
+    let padding = (cap_h * 0.5 + 2.0).max(10.0);
+    (cap_h, padding, h - padding * 2.0)
+}
+
 /// Long-throw vertical console fader + 24-segment LED peak meter (DS Mixer style)
 pub fn draw_console_fader_and_meter(
     ui: &mut Ui,
@@ -1130,9 +1139,7 @@ pub fn draw_console_fader_and_meter(
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click_and_drag());
     let mut changed = false;
 
-    let pad_t = 10.0;
-    let pad_b = 10.0;
-    let track_h = (h - pad_t - pad_b).max(20.0);
+    let (cap_h, pad_t, track_h) = fader_track_geometry(h);
     let track_top = rect.top() + pad_t;
     let track_bot = track_top + track_h;
 
@@ -1238,7 +1245,6 @@ pub fn draw_console_fader_and_meter(
 
     // Realistic hardware fader cap (3D metallic cap with center line)
     let cap_w = (w * 0.38).clamp(20.0, 30.0);
-    let cap_h = (track_h * 0.16).clamp(18.0, 30.0);
     let cap_rect = Rect::from_center_size(Pos2::new(fader_x, cap_y), Vec2::new(cap_w, cap_h));
     painter.rect_filled(cap_rect, CornerRadius::same(4), Color32::from_rgb(48, 58, 74));
     let inner_cap = cap_rect.shrink2(Vec2::new(2.0, 3.0));
@@ -2013,9 +2019,9 @@ pub fn draw_channel_strip(
 
     // Strictly bounded remaining vertical space for Fader + LED Meter (never overflows bottom scribble strip)
     let cursor_y = child_ui.cursor().top();
-    let remaining_h = (scribble_top - cursor_y - 2.0).max(36.0);
+    let remaining_h = (scribble_top - cursor_y - 2.0).max(0.0);
     let meter_db = state.channel_meters_db[flat_id];
-    if draw_console_fader_and_meter(
+    if remaining_h >= 36.0 && draw_console_fader_and_meter(
         &mut child_ui,
         &mut fader_db,
         max_db,
