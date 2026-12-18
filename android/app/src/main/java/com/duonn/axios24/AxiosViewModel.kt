@@ -183,6 +183,19 @@ class AxiosViewModel(app: Application) : AndroidViewModel(app) {
     var personalMonitorAux by mutableIntStateOf(0)
     var unlockPinInput by mutableStateOf("")
 
+    // Duonn RD 1.0.3 Extended Register Bank (`0x2000..=0x3837`) & Hardware System State
+    val extRegs = HashMap<Int, Int>()
+    var soloModeMix by mutableStateOf(false)
+        private set
+    var hwWifiEnabled by mutableStateOf(true)
+        private set
+    var hwPanelLocked by mutableStateOf(false)
+        private set
+    var hwSceneKeyLock by mutableStateOf(false)
+        private set
+    var hwPanelLamp by mutableIntStateOf(80)
+        private set
+
     private val txQueue = LinkedBlockingQueue<ByteArray>()
     private val netRunning = AtomicBoolean(false)
     private val connToken = AtomicInteger(0)
@@ -403,6 +416,21 @@ class AxiosViewModel(app: Application) : AndroidViewModel(app) {
     fun setChannelSolo(sel: SelectedChannel, solo: Boolean) {
         val (g, c) = sel.groupAndIndex()
         if (g == 4) return
+        // Backward-compatible LAST SOLO fallback on Legacy / AX24E 25.11 (or Demo offline)
+        if (solo && !soloModeMix && (!isConnected || !firmwareLayout.isDuonnRd)) {
+            for (id in 0 until 38) {
+                val other = SelectedChannel.fromFlatId(id)
+                if (other != sel && channelSolo(other)) {
+                    setChannelSoloRaw(other, false)
+                }
+            }
+        }
+        setChannelSoloRaw(sel, solo)
+    }
+
+    private fun setChannelSoloRaw(sel: SelectedChannel, solo: Boolean) {
+        val (g, c) = sel.groupAndIndex()
+        if (g == 4) return
         val level = if (solo) 0x04B0 else 0
         when {
             g == 3 && c == 8 -> {
@@ -429,11 +457,84 @@ class AxiosViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun clearAllSolos() {
+        if (firmwareLayout.isDuonnRd) {
+            sendRawDeviceReg(REG_RD_CLEAR_SOLO, 1)
+        }
         for (id in 0 until 42) {
             val sel = SelectedChannel.fromFlatId(id)
             if (channelSolo(sel)) setChannelSolo(sel, false)
         }
         toast("Todos os Solos foram limpos!")
+    }
+
+    fun sendRawDeviceReg(devReg: Int, value: Int) {
+        if (isConnected) {
+            txQueue.offer(AxiosProtocol.buildParamWriteFrame(listOf(devReg to value)))
+        }
+    }
+
+    fun setExtReg(devReg: Int, value: Int) {
+        extRegs[devReg] = value
+        if (firmwareLayout.isDuonnRd) {
+            sendRawDeviceReg(devReg, value)
+        }
+        uiTick++
+    }
+
+    fun updateSoloModeMix(mix: Boolean) {
+        soloModeMix = mix
+        if (firmwareLayout.isDuonnRd) {
+            setExtReg(REG_RD_SOLO_MODE, if (mix) 1 else 0)
+        }
+        toast(if (mix) "Solo Mode: MIX SOLO" else "Solo Mode: LAST SOLO")
+    }
+
+    fun updateHwWifiEnabled(on: Boolean) {
+        if (isConnected && !firmwareLayout.isDuonnRd) {
+            toast("Controle Wi-Fi exige firmware DUONN-RD 1.0.3 na mesa.")
+            return
+        }
+        hwWifiEnabled = on
+        if (isConnected) {
+            txQueue.offer(AxiosProtocol.buildKvFrame(if (on) "WIFI_EN=on\n" else "WIFI_EN=off\n", true))
+        }
+        toast(if (on) "Wi-Fi Mesa: LIGADO" else "Wi-Fi Mesa: DESLIGADO")
+    }
+
+    fun updateHwPanelLock(locked: Boolean, pwd: String = "0000") {
+        if (isConnected && !firmwareLayout.isDuonnRd) {
+            toast("Trava do painel físico exige firmware DUONN-RD 1.0.3.")
+            return
+        }
+        hwPanelLocked = locked
+        if (isConnected) {
+            val cmd = if (locked) "CMD=FORCELOCK\nLOCK=ON\n" else "CMD=CHGLOCK\nPWD=$pwd\nLOCK=OFF\n"
+            txQueue.offer(AxiosProtocol.buildKvFrame(cmd, true))
+            sendRawDeviceReg(REG_RD_LOCK_STATUS, if (locked) 1 else 0)
+        }
+        toast(if (locked) "Painel Físico: TRAVADO" else "Painel Físico: LIVRE")
+    }
+
+    fun updateHwSceneKeyLock(locked: Boolean) {
+        hwSceneKeyLock = locked
+        if (isConnected) {
+            val cmd = if (firmwareLayout.isDuonnRd) {
+                if (locked) "CMD=SCENEKEYLOCK\nSCENEKEYLOCK=ON\n" else "CMD=SCENEKEYLOCK\nSCENEKEYLOCK=OFF\n"
+            } else {
+                if (locked) "SCENEKEYLOCK=1\n" else "SCENEKEYLOCK=0\n"
+            }
+            txQueue.offer(AxiosProtocol.buildKvFrame(cmd, true))
+        }
+        toast(if (locked) "Tecla Cenas: TRAVADA" else "Tecla Cenas: LIVRE")
+    }
+
+    fun updateHwPanelLamp(brightness: Int) {
+        if (isConnected && !firmwareLayout.isDuonnRd) return
+        val b = brightness.coerceIn(0, 100)
+        hwPanelLamp = b
+        if (isConnected) {
+            txQueue.offer(AxiosProtocol.buildKvFrame("LAMP=$b\n", true))
+        }
     }
 
     fun inputPreampGainDb(ch: Int): Float =
@@ -571,7 +672,7 @@ class AxiosViewModel(app: Application) : AndroidViewModel(app) {
     }
     fun setCompRatio(group: Int, ch: Int, ratio: Float) {
         val p = if (group == 3) 0x45 else 0x1E
-        val scale = if (firmwareLayout == FirmwareLayout.AX24E_2511) 100f else 10f
+        val scale = if (firmwareLayout == FirmwareLayout.LEGACY) 10f else 100f
         setGroupParam(group, ch, p, (ratio.coerceIn(1f, 20f) * scale).roundToInt())
     }
 
@@ -1054,6 +1155,17 @@ class AxiosViewModel(app: Application) : AndroidViewModel(app) {
         for (slot in 1..16) {
             txQueue.offer(AxiosProtocol.buildFrame(0x04, byteArrayOf(slot.toByte())))
         }
+        // Universal KV handshake (safe on Legacy, AX24E 25.11, and DUONN-RD 1.0.3)
+        txQueue.offer(AxiosProtocol.buildKvFrame("DEVNAME=\nFW_VER=\nSCENEKEYLOCK=\n", false))
+        if (firmwareLayout.isDuonnRd) {
+            readDuonnRdStatus()
+        }
+    }
+
+    private fun readDuonnRdStatus() {
+        if (!isConnected || !firmwareLayout.isDuonnRd) return
+        txQueue.offer(AxiosProtocol.buildParamReadFrame(listOf(REG_RD_LOCK_STATUS, REG_RD_LIMITER_GLOBAL, REG_RD_SOLO_MODE)))
+        txQueue.offer(AxiosProtocol.buildKvFrame("WIFI_EN=\nLOCK=\n", false))
     }
 
     fun syncAllRegistersToHardware() {
@@ -1132,10 +1244,21 @@ class AxiosViewModel(app: Application) : AndroidViewModel(app) {
             }
             if (updates.isNotEmpty()) {
                 withContext(Dispatchers.Main) {
-                    if (updates.any { it.first >= NUM_REGS }) {
+                    if (updates.any { it.first >= EXT_REG_BASE }) {
+                        firmwareLayout = FirmwareLayout.DUONN_RD_103
+                    } else if (updates.any { it.first >= NUM_REGS } && firmwareLayout == FirmwareLayout.LEGACY) {
                         firmwareLayout = FirmwareLayout.AX24E_2511
                     }
                     for ((devReg, v) in updates) {
+                        if (devReg >= EXT_REG_BASE) {
+                            extRegs[devReg] = v
+                            if (devReg == REG_RD_SOLO_MODE) soloModeMix = (v != 0)
+                            continue
+                        }
+                        // Only treat 0x0CE6 as lock status on DUONN-RD 1.0.3! On older firmwares it is a regular DSP register.
+                        if (firmwareLayout.isDuonnRd && devReg == REG_RD_LOCK_STATUS) {
+                            hwPanelLocked = (v != 0)
+                        }
                         val r = firmwareLayout.fromDevice(devReg)
                         if (r != null) regs[r] = v
                     }
@@ -1170,7 +1293,35 @@ class AxiosViewModel(app: Application) : AndroidViewModel(app) {
                     channelMetersDb[37] = masterDb
                 }
             }
-        } else if (cmd != 0x39 && cmd != 0x00) {
+        } else if (cmd == 0x39 || cmd == 0x3A) {
+            val txt = payload.toString(Charsets.UTF_8)
+            withContext(Dispatchers.Main) {
+                val prevLayout = firmwareLayout
+                for (line in txt.lines()) {
+                    val idx = line.indexOf('=')
+                    if (idx <= 0) continue
+                    val k = line.substring(0, idx).trim().uppercase()
+                    val v = line.substring(idx + 1).trim()
+                    val vu = v.uppercase()
+                    when (k) {
+                        "FW_VER", "DEVNAME" -> {
+                            FirmwareLayout.detect(v, v)?.let { firmwareLayout = it }
+                        }
+                        "WIFI_EN" -> hwWifiEnabled = (vu == "ON" || vu == "1" || vu == "TRUE")
+                        "LOCK" -> hwPanelLocked = (vu == "ON" || vu == "1" || vu == "TRUE")
+                        "SCENEKEYLOCK" -> hwSceneKeyLock = (vu == "ON" || vu == "1" || vu == "TRUE")
+                        "LAMP" -> v.toIntOrNull()?.let { hwPanelLamp = it.coerceIn(0, 100) }
+                    }
+                }
+                if (!prevLayout.isDuonnRd && firmwareLayout.isDuonnRd) {
+                    readDuonnRdStatus()
+                }
+                if (!firmwareLayout.isDuonnRd) {
+                    hwPanelLocked = false
+                }
+                uiTick++
+            }
+        } else if (cmd != 0x00) {
             val preview = payload.take(12).joinToString(" ") { String.format("%02X", it.toInt() and 0xFF) }
             val info = "Opcode 0x${String.format("%02X", cmd)} (${payload.size}B): $preview"
             withContext(Dispatchers.Main) {

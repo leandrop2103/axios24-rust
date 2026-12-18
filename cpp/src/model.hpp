@@ -14,6 +14,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -352,6 +353,14 @@ public:
     bool update_downloading = false;
     bool show_update_modal = false;
 
+    // Duonn RD 1.0.3 Extended Bank (`0x2000..=0x3837`) & Hardware System State
+    std::unordered_map<uint16_t, uint16_t> ext_regs;
+    bool solo_mode_mix = false;
+    bool hw_wifi_enabled = true;
+    bool hw_panel_locked = false;
+    uint8_t hw_panel_lamp = 80;
+    std::optional<size_t> pending_phantom_ch;
+
     explicit Axios24State(bool auto_network_init = true);
 
     void toast(std::string msg);
@@ -546,11 +555,19 @@ public:
     void toggle_master_dim();
     bool any_channel_soloed() const;
     void clear_all_solos();
+    uint16_t get_ext_reg(uint16_t dev_reg) const;
+    void set_ext_reg(uint16_t dev_reg, uint16_t val);
+    void set_solo_mode_mix(bool mix);
+    void set_hw_wifi_enabled(bool on);
+    void set_hw_panel_lock(bool locked, const std::string& pwd);
+    void set_hw_scene_key_lock(bool locked);
+    void set_hw_panel_lamp(uint8_t brightness);
     void trigger_stream_deck_macro(size_t idx);
     void apply_channel_preset(SelectedChannel sel, ChannelPreset preset);
 
 private:
     void set_single_channel_muted(SelectedChannel sel, bool muted);
+    void set_channel_solo_raw(SelectedChannel sel, bool solo);
     void set_safe_unplug_state(size_t ch, bool active);
     void save_auto_backup() const;
 

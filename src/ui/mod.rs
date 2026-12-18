@@ -49,6 +49,57 @@ pub fn render_app(
         render_soundcheck_wizard(ctx, state);
     }
 
+    // DUONN-RD 1.0.3 +48V Phantom Power Safety Confirmation Modal
+    if let Some(ch) = state.pending_phantom_ch {
+        let ch_name = state.channel_name(SelectedChannel::Input(ch)).to_string();
+        let mut keep_open = true;
+        egui::Window::new(RichText::new("Confirmar Phantom Power +48V").strong().color(Color32::from_rgb(231, 76, 60)))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .default_width(360.0)
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "Deseja ligar +48V Phantom Power no canal {} (CH{})?",
+                        ch_name,
+                        ch + 1
+                    ))
+                    .strong()
+                    .size(13.5),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Atenção: verifique se o microfone ou Direct Box conectado suporta +48V (evite usar em cabos P10/desbalanceados ou microfones ribbon sem proteção).")
+                        .size(11.5)
+                        .color(Color32::from_rgb(241, 196, 15)),
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("Ligar +48V").strong().color(Color32::WHITE))
+                                .fill(Color32::from_rgb(231, 76, 60))
+                                .min_size(Vec2::new(120.0, 30.0)),
+                        )
+                        .clicked()
+                    {
+                        state.set_input_phantom_48v(ch, true);
+                        keep_open = false;
+                    }
+                    if ui
+                        .add(egui::Button::new("Cancelar").min_size(Vec2::new(100.0, 30.0)))
+                        .clicked()
+                    {
+                        keep_open = false;
+                    }
+                });
+            });
+        if !keep_open {
+            state.pending_phantom_ch = None;
+        }
+    }
+
     let dark = state.dark_theme;
     let bar_bg = if dark { Color32::from_rgb(13, 17, 25) } else { Color32::from_rgb(228, 234, 244) };
     let bar_border = if dark { Color32::from_rgb(34, 45, 62) } else { Color32::from_rgb(185, 198, 215) };
@@ -115,12 +166,25 @@ pub fn render_app(
                     Color32::from_rgb(243, 156, 18),
                     Vec2::new(each_w, 18.0),
                 )
-                .on_hover_text("Desativa todos os botões Solo (S) ativos na mesa")
+                .on_hover_text("Desativa todos os botões Solo (S) ativos na mesa (0x2009 em RD 1.0.3)")
                 .clicked()
                 {
                     state.clear_all_solos();
                 }
             });
+            ui.add_space(2.0);
+            if draw_pill_button(
+                ui,
+                if state.solo_mode_mix { "SOLO: MIX (Múltiplo)" } else { "SOLO: LAST (Exclusivo)" },
+                state.solo_mode_mix,
+                Color32::from_rgb(52, 152, 219),
+                Vec2::new(ui.available_width(), 17.0),
+            )
+            .on_hover_text("DUONN-RD 1.0.3 (0x2008): alterna entre LAST SOLO (exclusivo) e MIX SOLO (vários canais ao mesmo tempo)")
+            .clicked()
+            {
+                state.set_solo_mode_mix(!state.solo_mode_mix);
+            }
             ui.add_space(2.0);
             let lr_linked = state.is_output_stereo_linked(8);
             if draw_pill_button(
@@ -1785,8 +1849,15 @@ fn render_edit_channel_page(ui: &mut Ui, state: &mut Axios24State) {
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing.x = 4.0;
                                     let p48 = state.input_phantom_48v(ch);
-                                    if draw_pill_button(ui, "+48V", p48, Color32::from_rgb(231, 76, 60), Vec2::new(48.0, 20.0)).clicked() {
-                                        state.set_input_phantom_48v(ch, !p48);
+                                    if draw_pill_button(ui, "+48V", p48, Color32::from_rgb(231, 76, 60), Vec2::new(48.0, 20.0))
+                                        .on_hover_text("Phantom Power +48V (pede confirmação ao ligar por segurança)")
+                                        .clicked()
+                                    {
+                                        if p48 {
+                                            state.set_input_phantom_48v(ch, false);
+                                        } else {
+                                            state.pending_phantom_ch = Some(ch);
+                                        }
                                     }
                                     let inv = state.input_phase_invert(ch);
                                     if draw_pill_button(ui, "Ø FASE", inv, Color32::from_rgb(243, 156, 18), Vec2::new(58.0, 20.0)).clicked() {
@@ -4414,8 +4485,100 @@ fn render_settings_page(ui: &mut Ui, state: &mut Axios24State) {
             ui.horizontal(|ui| {
                 ui.label("Nome do Dispositivo:");
                 ui.text_edit_singleline(&mut state.device_name);
-                ui.label(format!("| App: v{}", crate::updater::CURRENT_VERSION));
+                ui.label(format!("| App: v{} | FW: {}", crate::updater::CURRENT_VERSION, state.hw_link.firmware_layout.label()));
             });
+
+            ui.add_space(6.0);
+            Frame::NONE
+                .fill(if state.dark_theme {
+                    Color32::from_rgb(16, 26, 40)
+                } else {
+                    Color32::from_rgb(228, 238, 248)
+                })
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::same(10))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0, 180, 225)))
+                .show(ui, |ui| {
+                    let rd_hw_supported = matches!(state.hw_link.mode, crate::protocol::ConnectionMode::Demo)
+                        || state.hw_link.firmware_layout.is_duonn_rd();
+                    ui.label(
+                        RichText::new("Controles de Hardware & Retrocompatibilidade (Legado / 25.11 / DUONN-RD 1.0.3)")
+                            .strong()
+                            .size(13.5)
+                            .color(Color32::from_rgb(0, 205, 245)),
+                    );
+                    if !rd_hw_supported {
+                        ui.label(
+                            RichText::new(format!(
+                                "Modo Retrocompatível Ativo ({}): Solo Mode (LAST/MIX) e Tecla Cenas funcionam normalmente; Wi-Fi, Trava Painel HW e Lâmpada ficam desativados para proteger firmwares anteriores.",
+                                state.hw_link.firmware_layout.label()
+                            ))
+                            .size(11.5)
+                            .color(Color32::from_rgb(241, 196, 15)),
+                        );
+                    }
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                        ui.add_enabled_ui(rd_hw_supported, |ui| {
+                            if draw_pill_button(
+                                ui,
+                                if state.hw_wifi_enabled { "Wi-Fi Mesa: ON" } else { "Wi-Fi Mesa: OFF" },
+                                state.hw_wifi_enabled,
+                                Color32::from_rgb(39, 174, 96),
+                                Vec2::new(130.0, 26.0),
+                            )
+                            .clicked()
+                            {
+                                state.set_hw_wifi_enabled(!state.hw_wifi_enabled);
+                            }
+                            if draw_pill_button(
+                                ui,
+                                if state.hw_panel_locked { "Painel Físico: TRAVADO" } else { "Painel Físico: LIVRE" },
+                                state.hw_panel_locked,
+                                Color32::from_rgb(231, 76, 60),
+                                Vec2::new(175.0, 26.0),
+                            )
+                            .clicked()
+                            {
+                                let pwd = state.stored_password.clone();
+                                state.set_hw_panel_lock(!state.hw_panel_locked, &pwd);
+                            }
+                        });
+                        if draw_pill_button(
+                            ui,
+                            if state.scene_key_lock { "Tecla Cenas: TRAVADA" } else { "Tecla Cenas: LIVRE" },
+                            state.scene_key_lock,
+                            Color32::from_rgb(230, 126, 34),
+                            Vec2::new(165.0, 26.0),
+                        )
+                        .clicked()
+                        {
+                            state.set_hw_scene_key_lock(!state.scene_key_lock);
+                        }
+                        if draw_pill_button(
+                            ui,
+                            if state.solo_mode_mix { "Solo Mode: MIX" } else { "Solo Mode: LAST" },
+                            state.solo_mode_mix,
+                            Color32::from_rgb(52, 152, 219),
+                            Vec2::new(140.0, 26.0),
+                        )
+                        .clicked()
+                        {
+                            state.set_solo_mode_mix(!state.solo_mode_mix);
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.add_enabled_ui(rd_hw_supported, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Lâmpada do Painel (Panel Lamp):").strong());
+                            let mut lamp = state.hw_panel_lamp as i32;
+                            if ui.add(egui::Slider::new(&mut lamp, 0..=100).suffix("%")).changed() {
+                                state.set_hw_panel_lamp(lamp as u8);
+                            }
+                        });
+                    });
+                });
 
             ui.separator();
             ui.label(
@@ -4735,6 +4898,7 @@ fn render_connect_modal(ctx: &egui::Context, state: &mut Axios24State) {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Firmware da Mesa:").size(14.0).strong());
             for layout in [
+                crate::protocol::FirmwareLayout::DuonnRd103,
                 crate::protocol::FirmwareLayout::Ax24e2511,
                 crate::protocol::FirmwareLayout::Legacy,
             ] {

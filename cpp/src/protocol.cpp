@@ -253,8 +253,18 @@ void handle_incoming_bytes(const uint8_t* data, size_t len, const std::string* s
             break;
         }
         case 0x39:
+        case 0x3A:
         case 0x00: {
-            if (src_ip != nullptr) {
+            if (cmd == 0x39 || cmd == 0x3A) {
+                std::string txt(reinterpret_cast<const char*>(payload), plen);
+                if (!trim_str(txt).empty()) {
+                    NetEvent ev;
+                    ev.kind = NetEventKind::KvReply;
+                    ev.text = std::move(txt);
+                    push_ev(std::move(ev));
+                }
+            }
+            if (cmd != 0x3A && src_ip != nullptr) {
                 if (auto disc = parse_discovery_reply(cmd, payload, plen)) {
                     NetEvent ev;
                     ev.kind = NetEventKind::DeviceDiscovered;
@@ -324,8 +334,9 @@ void ensure_winsock_initialized() {
 
 const char* firmware_layout_label(FirmwareLayout layout) {
     switch (layout) {
-        case FirmwareLayout::Legacy:    return "Legado v1.0.25.0328 (3413 regs)";
-        case FirmwareLayout::Ax24e2511: return "AX24E 25.11.01.001 (3518 regs)";
+        case FirmwareLayout::Legacy:     return "Legado v1.0.25.0328 (3413 regs)";
+        case FirmwareLayout::Ax24e2511:  return "AX24E 25.11.01.001 (3518 regs)";
+        case FirmwareLayout::DuonnRd103: return "AX24E DUONN-RD 1.0.3 (3518 + Ext 0x2000)";
     }
     return "AX24E 25.11.01.001 (3518 regs)";
 }
@@ -342,8 +353,9 @@ uint16_t firmware_to_device(FirmwareLayout layout, uint16_t reg) {
 }
 
 std::optional<uint16_t> firmware_from_device(FirmwareLayout layout, uint16_t reg) {
+    if (reg >= EXT_REG_BASE) return std::nullopt;
     uint16_t r = reg;
-    if (layout == FirmwareLayout::Ax24e2511) {
+    if (layout == FirmwareLayout::Ax24e2511 || layout == FirmwareLayout::DuonnRd103) {
         if (reg < 0xB2F) {
             r = reg;
         } else if (reg < 0xB53) {
@@ -362,6 +374,12 @@ std::optional<uint16_t> firmware_from_device(FirmwareLayout layout, uint16_t reg
 
 std::optional<FirmwareLayout> firmware_detect(const std::string& dev_name, const std::string& fw_version) {
     std::string s = to_upper_ascii(dev_name + " " + fw_version);
+    if (s.find("DUONN-RD") != std::string::npos ||
+        s.find("DUONN_RD") != std::string::npos ||
+        s.find("RD 1.0") != std::string::npos ||
+        s.find("RD-1.0") != std::string::npos) {
+        return FirmwareLayout::DuonnRd103;
+    }
     if (s.find("AX24E") != std::string::npos ||
         s.find("AXIOS24E") != std::string::npos ||
         s.find("25.11") != std::string::npos) {
@@ -569,19 +587,33 @@ std::optional<OfficialSceneFile> decode_official_scn(const std::vector<uint8_t>&
         }
     }
 
-    FirmwareLayout layout = FirmwareLayout::Legacy;
+    bool has_rd_flag = (json_str.find("\"duonn_rd\"") != std::string::npos);
     for (const auto& kv : pairs) {
-        if (static_cast<size_t>(kv.first) >= NUM_REGS) {
-            layout = FirmwareLayout::Ax24e2511;
+        if (kv.first >= EXT_REG_BASE) {
+            has_rd_flag = true;
             break;
+        }
+    }
+    FirmwareLayout layout = FirmwareLayout::Legacy;
+    if (has_rd_flag) {
+        layout = FirmwareLayout::DuonnRd103;
+    } else {
+        for (const auto& kv : pairs) {
+            if (static_cast<size_t>(kv.first) >= NUM_REGS) {
+                layout = FirmwareLayout::Ax24e2511;
+                break;
+            }
         }
     }
 
     OfficialSceneFile out;
     out.regs = DEFAULT_REGS;
+    out.detected_layout = layout;
     size_t parsed_count = 0;
     for (const auto& kv : pairs) {
-        if (auto r = firmware_from_device(layout, kv.first)) {
+        if (kv.first >= EXT_REG_BASE) {
+            out.ext_regs.push_back(kv);
+        } else if (auto r = firmware_from_device(layout, kv.first)) {
             out.regs[*r] = kv.second;
             ++parsed_count;
         }
@@ -602,7 +634,7 @@ std::vector<uint8_t> encode_official_scn(
 ) {
     size_t n = firmware_layout_num_regs(layout);
     std::vector<uint16_t> dev(n, 0);
-    if (layout == FirmwareLayout::Ax24e2511) {
+    if (layout == FirmwareLayout::Ax24e2511 || layout == FirmwareLayout::DuonnRd103) {
         for (size_t i = 0; i < 26; ++i) dev[0xB2F + i] = static_cast<uint16_t>(i + 1);
         for (size_t i = 0; i < 10; ++i) dev[0xB49 + i] = static_cast<uint16_t>(i + 1);
     }
@@ -641,7 +673,9 @@ std::vector<uint8_t> encode_official_scn(
     oss << "{\"code\":\"0xE001\",\"type\":\"0x21\",\"magic\":28581,\"scenes\":[{\"num\":"
         << scene_num << ",\"name\":\"" << json_escape(scene_name)
         << "\",\"text\":[" << text_joined << "],\"data\":\"" << data_hex
-        << "\",\"magic\":584}]}";
+        << "\",\"magic\":584}]"
+        << (firmware_is_duonn_rd(layout) ? ",\"duonn_rd\":1" : "")
+        << "}";
 
     std::string json = oss.str();
     std::vector<uint8_t> out(json.size());
@@ -1104,6 +1138,25 @@ void HardwareLink::send_param(uint16_t reg, uint16_t val) {
     }
 }
 
+void HardwareLink::send_raw_device_reg(uint16_t dev_reg, uint16_t val) {
+    if (!mode.is_demo()) {
+        std::pair<uint16_t, uint16_t> p{dev_reg, val};
+        send_frame(build_param_write_frame(&p, 1));
+    }
+}
+
+void HardwareLink::read_raw_device_regs(const std::vector<uint16_t>& regs) {
+    if (!mode.is_demo() && !regs.empty()) {
+        send_frame(build_param_read_frame(regs));
+    }
+}
+
+void HardwareLink::send_kv(const std::string& kv_text, bool is_set) {
+    if (!mode.is_demo()) {
+        send_frame(build_kv_frame(kv_text, is_set));
+    }
+}
+
 void HardwareLink::sync_all_registers(const std::array<uint16_t, NUM_REGS>& regs) {
     if (mode.is_demo()) return;
     std::vector<std::pair<uint16_t, uint16_t>> batch;
@@ -1141,6 +1194,18 @@ void HardwareLink::read_all_registers() {
     for (uint8_t slot = 1; slot <= 16; ++slot) {
         send_frame(build_frame(0x04, &slot, 1));
     }
+    // Universal KV handshake (safe on ALL firmware versions: Legacy v1.0.25, AX24E 25.11, and DUONN-RD 1.0.3)
+    send_frame(build_kv_frame("DEVNAME=\nFW_VER=\nSCENEKEYLOCK=\n", false));
+    if (firmware_is_duonn_rd(firmware_layout)) {
+        read_duonn_rd_status();
+    }
+}
+
+void HardwareLink::read_duonn_rd_status() {
+    if (mode.is_demo() || !firmware_is_duonn_rd(firmware_layout)) return;
+    std::vector<uint16_t> rd_regs = {REG_RD_LOCK_STATUS, REG_RD_LIMITER_GLOBAL, REG_RD_SOLO_MODE};
+    send_frame(build_param_read_frame(rd_regs));
+    send_frame(build_kv_frame("WIFI_EN=\nLOCK=\n", false));
 }
 
 std::vector<NetEvent> HardwareLink::poll_events() {

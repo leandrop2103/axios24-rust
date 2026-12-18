@@ -10,7 +10,9 @@ use default_scene::DEFAULT_REGS;
 use eframe::egui;
 use protocol::{
     build_frame, build_kv_frame, decode_official_scn, detect_local_ipv4, parse_frame,
-    FirmwareLayout, AX24E_NUM_REGS, TCP_REMOTE_PORT, UDP_REMOTE_PORT,
+    FirmwareLayout, AX24E_NUM_REGS, EXT_REG_BASE, EXT_REG_COUNT, EXT_REG_END,
+    REG_RD_CLEAR_SOLO, REG_RD_LIMITER_GLOBAL, REG_RD_LOCK_STATUS, REG_RD_SOLO_MODE,
+    TCP_REMOTE_PORT, UDP_REMOTE_PORT,
 };
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
@@ -19,8 +21,11 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const EMU_DEV_NAME: &str = "AX24E-EMU";
-const EMU_FW_VER: &str = "AX24E.25.11.01.001";
+const EMU_DEV_NAME: &str = "AX24E-RD-EMU";
+const EMU_FW_VER: &str = "AX24E-DUONN-RD-1.0.3";
+const EMU_FW_BUILD: &str = "1030";
+const EMU_MACHINE: &str = "AX24E";
+const EMU_SP1_UID: &str = "DUONN-RD-103-EMU";
 const EMU_SCENES_FILE: &str = "emulator_scenes.bin";
 
 /// Exact register mapping function from fcn.00455d70 (matches src/model.rs & AX24E.25.11.01.001.exe)
@@ -121,6 +126,7 @@ fn lin_to_db(lin: f32) -> f32 {
 struct PersistedScenes {
     active_scene: u8,
     scenes: Vec<Vec<u16>>,
+    ext_scenes: Vec<Vec<u16>>,
     scene_names: Vec<String>,
     scene_ch_names: Vec<Vec<String>>,
     live_ch_names: Vec<String>,
@@ -139,12 +145,24 @@ struct PacketLogEntry {
 
 struct EmulatorCore {
     regs: Vec<u16>,
+    /// Duonn RD 1.0.3 Extended Register Bank (`0x2000..=0x3837`)
+    ext_regs: Vec<u16>,
     scenes: Vec<Vec<u16>>,
+    ext_scenes: Vec<Vec<u16>>,
     scene_names: Vec<String>,
     scene_ch_names: Vec<Vec<String>>,
     live_ch_names: Vec<String>,
     active_scene: u8,
     media_source: u8,
+    sim_layout: FirmwareLayout,
+    // Duonn RD 1.0.3 hardware system state (KV & extended registers)
+    wifi_enabled: bool,
+    panel_locked: bool,
+    panel_lock_pwd: String,
+    scene_key_lock: bool,
+    panel_lamp: u8,
+    last_led_mask: String,
+    ext_writes_count: u64,
     udp_clients: HashMap<SocketAddr, Instant>,
     tcp_clients: Vec<(SocketAddr, Arc<Mutex<TcpStream>>)>,
     udp_socket: Option<Arc<UdpSocket>>,
@@ -217,7 +235,14 @@ impl EmulatorCore {
             }
         }
 
+        let mut ext_regs = vec![0u16; EXT_REG_COUNT];
+        // RD 1.0.3 default extended registers:
+        // 0x2001 = 0x00FF (Limiter/Sidechain init default), 0x2008 = 0 (LAST SOLO)
+        ext_regs[(REG_RD_LIMITER_GLOBAL - EXT_REG_BASE) as usize] = 0x00FF;
+        ext_regs[(REG_RD_SOLO_MODE - EXT_REG_BASE) as usize] = 0;
+
         let mut scenes = vec![regs.clone(); 16];
+        let mut ext_scenes = vec![ext_regs.clone(); 16];
         let mut scene_names: Vec<String> = (1..=16)
             .map(|i| {
                 if i == 1 {
@@ -235,6 +260,9 @@ impl EmulatorCore {
             if let Some(p) = Self::decode_persisted(&raw) {
                 if p.scenes.len() == 16 && p.scene_names.len() == 16 {
                     scenes = p.scenes;
+                    if p.ext_scenes.len() == 16 {
+                        ext_scenes = p.ext_scenes;
+                    }
                     scene_names = p.scene_names;
                     scene_ch_names = p.scene_ch_names;
                     live_ch_names = p.live_ch_names;
@@ -252,20 +280,41 @@ impl EmulatorCore {
                     }
                     active_scene = p.active_scene.clamp(1, 16);
                     regs = scenes[(active_scene - 1) as usize].clone();
+                    ext_regs = ext_scenes[(active_scene - 1) as usize].clone();
                     loaded_scene_source =
                         format!("{} (Cena {:02}: {})", EMU_SCENES_FILE, active_scene, scene_names[(active_scene - 1) as usize]);
                 }
             }
         }
 
+        // Ensure RD 1.0.3 hardware lock register (0x0CE6) starts UNLOCKED (0) across live RAM & all scenes
+        if (REG_RD_LOCK_STATUS as usize) < regs.len() {
+            regs[REG_RD_LOCK_STATUS as usize] = 0;
+        }
+        for sc in &mut scenes {
+            if (REG_RD_LOCK_STATUS as usize) < sc.len() {
+                sc[REG_RD_LOCK_STATUS as usize] = 0;
+            }
+        }
+
         Self {
             regs,
+            ext_regs,
             scenes,
+            ext_scenes,
             scene_names,
             scene_ch_names,
             live_ch_names,
             active_scene,
             media_source: 1,
+            sim_layout: FirmwareLayout::DuonnRd103,
+            wifi_enabled: true,
+            panel_locked: false,
+            panel_lock_pwd: "0000".to_string(),
+            scene_key_lock: false,
+            panel_lamp: 80,
+            last_led_mask: "-".to_string(),
+            ext_writes_count: 0,
             udp_clients: HashMap::new(),
             tcp_clients: Vec::new(),
             udp_socket: None,
@@ -292,14 +341,19 @@ impl EmulatorCore {
     }
 
     fn persist_scenes(&self) {
-        // Simple deterministic binary format: magic "AXEM" + active_scene + 16*(regs + name + 60 ch names) + live_ch_names
-        let mut out = Vec::with_capacity(16 * AX24E_NUM_REGS * 2 + 16384);
-        out.extend_from_slice(b"AXEM1");
+        // AXEM2 format: base scenes + RD 1.0.3 extended bank (`0x2000..=0x3837`) per scene
+        let mut out = Vec::with_capacity(16 * (AX24E_NUM_REGS + EXT_REG_COUNT) * 2 + 16384);
+        out.extend_from_slice(b"AXEM2");
         out.push(self.active_scene);
         for s in 0..16 {
             let sc = &self.scenes[s];
             out.extend_from_slice(&(sc.len() as u32).to_le_bytes());
             for &v in sc {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            let esc = &self.ext_scenes[s];
+            out.extend_from_slice(&(esc.len() as u32).to_le_bytes());
+            for &v in esc {
                 out.extend_from_slice(&v.to_le_bytes());
             }
             let nb = self.scene_names[s].as_bytes();
@@ -327,13 +381,21 @@ impl EmulatorCore {
     }
 
     fn decode_persisted(data: &[u8]) -> Option<PersistedScenes> {
-        if data.len() < 6 || &data[0..5] != b"AXEM1" {
+        if data.len() < 6 {
             return None;
         }
+        let has_ext = if &data[0..5] == b"AXEM2" {
+            true
+        } else if &data[0..5] == b"AXEM1" {
+            false
+        } else {
+            return None;
+        };
         let mut pos = 5usize;
         let active_scene = *data.get(pos)?;
         pos += 1;
         let mut scenes = Vec::with_capacity(16);
+        let mut ext_scenes = Vec::with_capacity(16);
         let mut scene_names = Vec::with_capacity(16);
         let mut scene_ch_names = Vec::with_capacity(16);
         for _ in 0..16 {
@@ -348,6 +410,23 @@ impl EmulatorCore {
                 pos += 2;
             }
             scenes.push(sc);
+            if has_ext {
+                let elen = u32::from_le_bytes(data.get(pos..pos + 4)?.try_into().ok()?) as usize;
+                pos += 4;
+                if elen != EXT_REG_COUNT {
+                    return None;
+                }
+                let mut esc = Vec::with_capacity(elen);
+                for _ in 0..elen {
+                    esc.push(u16::from_le_bytes(data.get(pos..pos + 2)?.try_into().ok()?));
+                    pos += 2;
+                }
+                ext_scenes.push(esc);
+            } else {
+                let mut esc = vec![0u16; EXT_REG_COUNT];
+                esc[(REG_RD_LIMITER_GLOBAL - EXT_REG_BASE) as usize] = 0x00FF;
+                ext_scenes.push(esc);
+            }
             let nlen = u16::from_le_bytes(data.get(pos..pos + 2)?.try_into().ok()?) as usize;
             pos += 2;
             let nm = String::from_utf8_lossy(data.get(pos..pos + nlen)?).to_string();
@@ -374,6 +453,7 @@ impl EmulatorCore {
         Some(PersistedScenes {
             active_scene,
             scenes,
+            ext_scenes,
             scene_names,
             scene_ch_names,
             live_ch_names,
@@ -401,9 +481,160 @@ impl EmulatorCore {
         });
     }
 
+    fn sim_fw_ver(&self) -> &'static str {
+        match self.sim_layout {
+            FirmwareLayout::DuonnRd103 => EMU_FW_VER,
+            FirmwareLayout::Ax24e2511 => "AX24E.25.11.01.001",
+            FirmwareLayout::Legacy => "V1.0.25.0328",
+        }
+    }
+
+    fn sim_dev_name(&self) -> &'static str {
+        match self.sim_layout {
+            FirmwareLayout::DuonnRd103 => EMU_DEV_NAME,
+            FirmwareLayout::Ax24e2511 => "AX24E-EMU",
+            FirmwareLayout::Legacy => "AXIOS24-LEG",
+        }
+    }
+
     fn get_legacy_reg(&self, legacy_reg: u16) -> u16 {
-        let dev = FirmwareLayout::Ax24e2511.to_device(legacy_reg) as usize;
+        let dev = self.sim_layout.to_device(legacy_reg) as usize;
         self.regs.get(dev).copied().unwrap_or(0)
+    }
+
+    fn db_to_vu_byte(db: f32) -> u8 {
+        (db.clamp(-90.0, 6.0).round() as i8) as u8
+    }
+
+    /// Returns packed hardware VU meter register values (`0x02..=0x0E`, `0x29..=0x2A`, `0x2B..=0x2F`)
+    /// so both our apps (Rust/C++/Android) and the official RD 1.0.3 app see live channel VUs!
+    fn vu_hw_reg_value(&self, dev_reg: u16) -> Option<u16> {
+        match dev_reg {
+            0x02..=0x0D => {
+                let idx = ((dev_reg - 0x02) * 2) as usize;
+                let lo = Self::db_to_vu_byte(self.input_vu_db.get(idx).copied().unwrap_or(-90.0));
+                let hi = Self::db_to_vu_byte(self.input_vu_db.get(idx + 1).copied().unwrap_or(-90.0));
+                Some(u16::from_le_bytes([lo, hi]))
+            }
+            0x0E => {
+                let digi = Self::db_to_vu_byte(self.input_vu_db[24]);
+                Some(u16::from_le_bytes([digi, digi]))
+            }
+            0x29 | 0x2A => {
+                let fx_db = ((self.master_l_vu_db + self.master_r_vu_db) * 0.5 - 12.0).clamp(-90.0, 0.0);
+                let b = Self::db_to_vu_byte(fx_db);
+                Some(u16::from_le_bytes([b, 0]))
+            }
+            0x2B..=0x2E => {
+                let idx = ((dev_reg - 0x2B) * 2) as usize;
+                let lo = Self::db_to_vu_byte(self.aux_vu_db.get(idx).copied().unwrap_or(-90.0));
+                let hi = Self::db_to_vu_byte(self.aux_vu_db.get(idx + 1).copied().unwrap_or(-90.0));
+                Some(u16::from_le_bytes([lo, hi]))
+            }
+            0x2F => {
+                let l = Self::db_to_vu_byte(self.master_l_vu_db);
+                let r = Self::db_to_vu_byte(self.master_r_vu_db);
+                Some(u16::from_le_bytes([l, r]))
+            }
+            _ => None,
+        }
+    }
+
+    fn get_device_reg(&self, dev_reg: u16) -> u16 {
+        if dev_reg == REG_RD_LOCK_STATUS {
+            return if self.panel_locked { 1 } else { 0 };
+        }
+        if let Some(vu) = self.vu_hw_reg_value(dev_reg) {
+            return vu;
+        }
+        if (EXT_REG_BASE..=EXT_REG_END).contains(&dev_reg) {
+            let idx = (dev_reg - EXT_REG_BASE) as usize;
+            self.ext_regs.get(idx).copied().unwrap_or(0)
+        } else {
+            self.regs.get(dev_reg as usize).copied().unwrap_or(0)
+        }
+    }
+
+    fn set_panel_locked(&mut self, locked: bool, origin_peer: Option<&str>) {
+        self.panel_locked = locked;
+        let val = if locked { 1u16 } else { 0u16 };
+        if (REG_RD_LOCK_STATUS as usize) < self.regs.len() {
+            self.regs[REG_RD_LOCK_STATUS as usize] = val;
+        }
+        let mut p = Vec::with_capacity(4);
+        p.extend_from_slice(&REG_RD_LOCK_STATUS.to_be_bytes());
+        p.extend_from_slice(&val.to_be_bytes());
+        self.broadcast_frame(&build_frame(0x25, &p), origin_peer);
+    }
+
+    fn set_device_reg(&mut self, dev_reg: u16, val: u16) {
+        if dev_reg == REG_RD_LOCK_STATUS {
+            self.panel_locked = val != 0;
+        }
+        if (EXT_REG_BASE..=EXT_REG_END).contains(&dev_reg) {
+            let idx = (dev_reg - EXT_REG_BASE) as usize;
+            if idx < self.ext_regs.len() {
+                self.ext_regs[idx] = val;
+                self.ext_writes_count += 1;
+            }
+        } else if (dev_reg as usize) < self.regs.len() {
+            self.regs[dev_reg as usize] = val;
+        }
+    }
+
+    fn is_solo_mode_mix(&self) -> bool {
+        self.get_device_reg(REG_RD_SOLO_MODE) != 0
+    }
+
+    fn set_solo_mode_mix(&mut self, mix: bool, origin_peer: Option<&str>) {
+        let val = if mix { 1u16 } else { 0u16 };
+        self.set_device_reg(REG_RD_SOLO_MODE, val);
+        let mut p = Vec::with_capacity(4);
+        p.extend_from_slice(&REG_RD_SOLO_MODE.to_be_bytes());
+        p.extend_from_slice(&val.to_be_bytes());
+        self.broadcast_frame(&build_frame(0x25, &p), origin_peer);
+    }
+
+    /// Hardware CLEAR SOLO (`0x2009 = 1`): turns off all active input/output solos and broadcasts changes
+    fn clear_all_solos(&mut self, origin_peer: Option<&str>) -> usize {
+        let mut cleared_payload = Vec::new();
+        let mut count = 0usize;
+        // Inputs 0..25: solo regs are param 0x17 and 0x18
+        for ch in 0..25 {
+            for &param in &[0x17u16, 0x18u16] {
+                let leg = map_reg(1, ch, param);
+                let dev = FirmwareLayout::DuonnRd103.to_device(leg);
+                if let Some(slot) = self.regs.get_mut(dev as usize) {
+                    if (*slot & 0x3FFF) != 0 {
+                        *slot = 0;
+                        cleared_payload.extend_from_slice(&dev.to_be_bytes());
+                        cleared_payload.extend_from_slice(&0u16.to_be_bytes());
+                        count += 1;
+                    }
+                }
+            }
+        }
+        // Outputs AUX 1..8 + MAIN L/R: solo regs are param 0x4A and 0x4B
+        for out in 0..10 {
+            for &param in &[0x4Au16, 0x4Bu16] {
+                let leg = map_reg(3, out, param);
+                let dev = FirmwareLayout::DuonnRd103.to_device(leg);
+                if let Some(slot) = self.regs.get_mut(dev as usize) {
+                    if (*slot & 0x3FFF) != 0 {
+                        *slot = 0;
+                        cleared_payload.extend_from_slice(&dev.to_be_bytes());
+                        cleared_payload.extend_from_slice(&0u16.to_be_bytes());
+                        count += 1;
+                    }
+                }
+            }
+        }
+        if !cleared_payload.is_empty() {
+            for chunk in cleared_payload.chunks(56 * 4) {
+                self.broadcast_frame(&build_frame(0x25, chunk), origin_peer);
+            }
+        }
+        count
     }
 
     /// Exact AX24E.25.11.01.001 Mute polarity (@ 0x00466A2C / 0x00441976):
@@ -619,7 +850,18 @@ impl EmulatorCore {
     }
 
     fn describe_register_write(dev_reg: u16, val: u16) -> String {
-        if let Some(leg) = FirmwareLayout::Ax24e2511.from_device(dev_reg) {
+        if (EXT_REG_BASE..=EXT_REG_END).contains(&dev_reg) {
+            return match dev_reg {
+                REG_RD_LIMITER_GLOBAL => format!("RD Limiter Global [0x2001] = 0x{:04X}", val),
+                REG_RD_SOLO_MODE => format!(
+                    "RD Solo Mode [0x2008] = {}",
+                    if val != 0 { "MIX SOLO" } else { "LAST SOLO" }
+                ),
+                REG_RD_CLEAR_SOLO => format!("RD Clear Solo [0x2009] = {}", val),
+                _ => format!("RD Ext[0x{:04X}] = 0x{:04X} ({})", dev_reg, val, val),
+            };
+        }
+        if let Some(leg) = FirmwareLayout::DuonnRd103.from_device(dev_reg) {
             if (0x40..(0x40 + 25 * 0x3E)).contains(&leg) {
                 let rel = leg - 0x40;
                 let ch = (rel / 0x3E) as usize;
@@ -722,6 +964,7 @@ impl EmulatorCore {
                 let slot = payload.first().copied().unwrap_or(1).clamp(1, 16);
                 let idx = (slot - 1) as usize;
                 self.regs = self.scenes[idx].clone();
+                self.ext_regs = self.ext_scenes[idx].clone();
                 self.live_ch_names = self.scene_ch_names[idx].clone();
                 self.active_scene = slot;
                 self.persist_scenes();
@@ -730,20 +973,24 @@ impl EmulatorCore {
                     proto,
                     peer,
                     cmd,
-                    format!("CARREGAR CENA {:02} ({})", slot, self.scene_names[idx]),
+                    format!("CARREGAR CENA {:02} ({}) [RD+Ext]", slot, self.scene_names[idx]),
                     raw_frame,
                 );
             }
-            // 0x03: Parameter Write — update RAM, echo 0x03 ACK to sender, push 0x25 to others
+            // 0x03: Parameter Write — base bank (0x0000..0x0DBE) + RD 1.0.3 extended bank (0x2000..0x3837)
             0x03 => {
                 let mut pairs = Vec::new();
                 let mut desc = Vec::new();
                 let mut ack_payload = Vec::new();
+                let mut trigger_clear_solo = false;
                 for chunk in payload.chunks_exact(4) {
                     let r = u16::from_be_bytes([chunk[0], chunk[1]]);
                     let v = u16::from_be_bytes([chunk[2], chunk[3]]);
-                    if (r as usize) < self.regs.len() {
-                        self.regs[r as usize] = v;
+                    if r == REG_RD_CLEAR_SOLO && v != 0 {
+                        trigger_clear_solo = true;
+                        self.set_device_reg(r, 0);
+                    } else {
+                        self.set_device_reg(r, v);
                     }
                     if desc.len() < 3 {
                         desc.push(Self::describe_register_write(r, v));
@@ -751,6 +998,10 @@ impl EmulatorCore {
                     pairs.push((r, v));
                     ack_payload.extend_from_slice(&r.to_be_bytes());
                     ack_payload.extend_from_slice(&v.to_be_bytes());
+                }
+                if trigger_clear_solo {
+                    let cleared = self.clear_all_solos(None);
+                    desc.push(format!("({} solos limpos)", cleared));
                 }
                 if !pairs.is_empty() {
                     replies.push(build_frame(0x03, &ack_payload));
@@ -778,12 +1029,12 @@ impl EmulatorCore {
                 p.extend_from_slice(name.as_bytes());
                 replies.push(build_frame(0x04, &p));
             }
-            // 0x06: Parameter Read
+            // 0x06: Parameter Read — supports base regs, live hardware VUs, and RD 1.0.3 extended regs (0x2000..=0x3837)
             0x06 => {
                 let mut out_payload = Vec::new();
                 for chunk in payload.chunks_exact(2) {
                     let r = u16::from_be_bytes([chunk[0], chunk[1]]);
-                    let v = self.regs.get(r as usize).copied().unwrap_or(0);
+                    let v = self.get_device_reg(r);
                     out_payload.extend_from_slice(&r.to_be_bytes());
                     out_payload.extend_from_slice(&v.to_be_bytes());
                 }
@@ -798,6 +1049,7 @@ impl EmulatorCore {
                 let slot = payload.first().copied().unwrap_or(self.active_scene).clamp(1, 16);
                 let idx = (slot - 1) as usize;
                 self.scenes[idx] = self.regs.clone();
+                self.ext_scenes[idx] = self.ext_regs.clone();
                 self.scene_ch_names[idx] = self.live_ch_names.clone();
                 if payload.len() > 1 {
                     let nm = String::from_utf8_lossy(&payload[1..])
@@ -828,6 +1080,7 @@ impl EmulatorCore {
                 let slot = payload.first().copied().unwrap_or(self.active_scene).clamp(1, 16);
                 let idx = (slot - 1) as usize;
                 self.scenes[idx] = self.regs.clone();
+                self.ext_scenes[idx] = self.ext_regs.clone();
                 self.scene_ch_names[idx] = self.live_ch_names.clone();
                 if payload.len() > 1 {
                     let nm = String::from_utf8_lossy(&payload[1..])
@@ -887,23 +1140,173 @@ impl EmulatorCore {
             0x38 => {
                 replies.push(build_frame(0x38, payload));
             }
-            // 0x39: KV Query
+            // 0x39: KV Query (Adapts to simulated firmware generation: Legacy / AX24E 25.11 / DUONN-RD 1.0.3)
             0x39 => {
-                let req = String::from_utf8_lossy(payload).trim().replace('\n', " ");
-                let kv = if req.contains("SCENEKEYLOCK") {
-                    "SCENEKEYLOCK=0\n".to_string()
+                let req_raw = String::from_utf8_lossy(payload);
+                let req_upper = req_raw.to_ascii_uppercase();
+                let fw_v = self.sim_fw_ver();
+                let dev_n = self.sim_dev_name();
+                let is_rd = self.sim_layout.is_duonn_rd();
+                let mut kv_lines = Vec::new();
+                let mut matched_specific = false;
+
+                if req_upper.contains("DEVNAME") {
+                    matched_specific = true;
+                    kv_lines.push(format!("DEVNAME={}", dev_n));
+                }
+                if req_upper.contains("FW_VER") {
+                    matched_specific = true;
+                    kv_lines.push(format!("FW_VER={}", fw_v));
+                }
+                if req_upper.contains("SCENEKEYLOCK") {
+                    matched_specific = true;
+                    let val_s = if is_rd {
+                        if self.scene_key_lock { "ON" } else { "OFF" }
+                    } else if self.scene_key_lock {
+                        "1"
+                    } else {
+                        "0"
+                    };
+                    kv_lines.push(format!("SCENEKEYLOCK={}", val_s));
+                }
+                if is_rd && req_upper.contains("WIFI_EN") {
+                    matched_specific = true;
+                    kv_lines.push(format!(
+                        "WIFI_EN={}",
+                        if self.wifi_enabled { "on" } else { "off" }
+                    ));
+                }
+                if is_rd && req_upper.contains("LOCK=") && !req_upper.contains("SCENEKEYLOCK") {
+                    matched_specific = true;
+                    kv_lines.push(format!(
+                        "LOCK={}",
+                        if self.panel_locked { "ON" } else { "OFF" }
+                    ));
+                }
+                if req_upper.contains("MACHINE") || req_upper.contains("SP1_UID") {
+                    matched_specific = true;
+                    kv_lines.push(format!("MACHINE={}", EMU_MACHINE));
+                    kv_lines.push(format!("DEVNAME={}", dev_n));
+                    kv_lines.push(format!("FW_VER={}", fw_v));
+                    kv_lines.push(format!("FW_BUILD={}", if is_rd { EMU_FW_BUILD } else { "1018" }));
+                    if is_rd {
+                        kv_lines.push(format!("SP1_UID={}", EMU_SP1_UID));
+                    }
+                }
+
+                let kv = if matched_specific {
+                    format!("{}\n", kv_lines.join("\n"))
+                } else if is_rd {
+                    format!(
+                        "MACHINE={}\nDEVNAME={}\nFW_VER={}\nFW_BUILD={}\nSP1_UID={}\nSN=EMU20260103\nMODEL=AX24E\n",
+                        EMU_MACHINE, dev_n, fw_v, EMU_FW_BUILD, EMU_SP1_UID
+                    )
                 } else {
                     format!(
                         "DEVNAME={}\nFW_VER={}\nFW_BUILD=1018\nSN=EMU20260001\nMODEL=AX24E\n",
-                        EMU_DEV_NAME, EMU_FW_VER
+                        dev_n, fw_v
                     )
                 };
                 replies.push(build_kv_frame(&kv, false));
-                self.push_log(proto, peer, cmd, format!("KV [{}] -> {}", req, EMU_DEV_NAME), raw_frame);
+                self.push_log(
+                    proto,
+                    peer,
+                    cmd,
+                    format!("KV QUERY [{}] -> {}", req_raw.trim().replace('\n', " "), fw_v),
+                    raw_frame,
+                );
             }
-            // 0x3A: KV Set
+            // 0x3A: KV Set (DUONN-RD 1.0.3: WIFI_EN, CHGLOCK, FORCELOCK, SCENEKEYLOCK, LAMP)
             0x3A => {
-                replies.push(build_frame(0x3A, payload));
+                let req_raw = String::from_utf8_lossy(payload).to_string();
+                let mut reply_kv = Vec::new();
+                let mut summary_parts = Vec::new();
+                let mut pwd_arg: Option<String> = None;
+                let mut cmd_arg: Option<String> = None;
+                let mut lock_arg: Option<String> = None;
+
+                for line in req_raw.lines() {
+                    let line = line.trim();
+                    if let Some((k, v)) = line.split_once('=') {
+                        let ku = k.trim().to_ascii_uppercase();
+                        let vu = v.trim().to_ascii_uppercase();
+                        match ku.as_str() {
+                            "CMD" => cmd_arg = Some(vu),
+                            "PWD" => pwd_arg = Some(v.trim().to_string()),
+                            "LOCK" => lock_arg = Some(vu),
+                            "WIFI_EN" => {
+                                self.wifi_enabled = vu == "ON" || vu == "1" || vu == "TRUE";
+                                let st = if self.wifi_enabled { "on" } else { "off" };
+                                reply_kv.push(format!("WIFI_EN={}", st));
+                                summary_parts.push(format!("Wi-Fi={}", st));
+                            }
+                            "SCENEKEYLOCK" => {
+                                self.scene_key_lock = vu == "ON" || vu == "1" || vu == "TRUE";
+                                let st = if self.scene_key_lock { "ON" } else { "OFF" };
+                                reply_kv.push(format!("SCENEKEYLOCK={}", st));
+                                summary_parts.push(format!("SceneKeyLock={}", st));
+                            }
+                            "LAMP" | "PANEL_LAMP" => {
+                                if let Ok(v_u8) = v.trim().parse::<u8>() {
+                                    self.panel_lamp = v_u8.min(100);
+                                    reply_kv.push(format!("LAMP={}", self.panel_lamp));
+                                    summary_parts.push(format!("Lamp={}%", self.panel_lamp));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+
+                if let Some(c) = cmd_arg.as_deref() {
+                    match c {
+                        "FORCELOCK" => {
+                            self.set_panel_locked(true, None);
+                            reply_kv.push("LOCK=ON".to_string());
+                            summary_parts.push("FORCELOCK -> ON".to_string());
+                        }
+                        "CHGLOCK" => {
+                            if let Some(p) = pwd_arg {
+                                if !p.is_empty() {
+                                    self.panel_lock_pwd = p;
+                                }
+                            }
+                            let next_locked = if let Some(l) = lock_arg {
+                                l == "ON" || l == "1"
+                            } else {
+                                !self.panel_locked
+                            };
+                            self.set_panel_locked(next_locked, None);
+                            let st = if self.panel_locked { "ON" } else { "OFF" };
+                            reply_kv.push(format!("LOCK={}", st));
+                            summary_parts.push(format!("CHGLOCK -> {}", st));
+                        }
+                        _ => {}
+                    }
+                } else if let Some(l) = lock_arg {
+                    self.set_panel_locked(l == "ON" || l == "1", None);
+                    let st = if self.panel_locked { "ON" } else { "OFF" };
+                    reply_kv.push(format!("LOCK={}", st));
+                    summary_parts.push(format!("LOCK={}", st));
+                }
+
+                if reply_kv.is_empty() {
+                    replies.push(build_frame(0x3A, payload));
+                } else {
+                    let resp_str = format!("{}\n", reply_kv.join("\n"));
+                    replies.push(build_kv_frame(&resp_str, true));
+                }
+                self.push_log(
+                    proto,
+                    peer,
+                    cmd,
+                    if summary_parts.is_empty() {
+                        format!("KV SET [{}]", req_raw.trim().replace('\n', " "))
+                    } else {
+                        format!("KV SET: {}", summary_parts.join(", "))
+                    },
+                    raw_frame,
+                );
             }
             // 0x46: Live RTA / VU telemetry poll [start, count]
             0x46 => {
@@ -915,35 +1318,54 @@ impl EmulatorCore {
                 p.extend_from_slice(&self.rta_bands[start..start + count]);
                 replies.push(build_frame(0x46, &p));
             }
-            // 0x5A: Read Scene Register Chunk [slot, count, start_hi, start_lo]
+            // 0x5A: Read Scene Register Chunk [slot, count, start_hi, start_lo] (supports base + RD ext 0x2000+)
             0x5A => {
                 if payload.len() >= 4 {
                     let slot = payload[0].clamp(1, 16);
                     let count = payload[1].min(60) as usize;
-                    let start = u16::from_be_bytes([payload[2], payload[3]]) as usize;
-                    let sc = &self.scenes[(slot - 1) as usize];
+                    let start = u16::from_be_bytes([payload[2], payload[3]]);
+                    let idx = (slot - 1) as usize;
                     let mut p = Vec::with_capacity(4 + count * 2);
                     p.push(slot);
                     p.push(count as u8);
-                    p.extend_from_slice(&(start as u16).to_be_bytes());
+                    p.extend_from_slice(&start.to_be_bytes());
                     for i in 0..count {
-                        let v = sc.get(start + i).copied().unwrap_or(0);
+                        let r = start.wrapping_add(i as u16);
+                        let v = if r == REG_RD_LOCK_STATUS {
+                            if self.panel_locked { 1 } else { 0 }
+                        } else if (EXT_REG_BASE..=EXT_REG_END).contains(&r) {
+                            self.ext_scenes[idx]
+                                .get((r - EXT_REG_BASE) as usize)
+                                .copied()
+                                .unwrap_or(0)
+                        } else {
+                            self.scenes[idx].get(r as usize).copied().unwrap_or(0)
+                        };
                         p.extend_from_slice(&v.to_be_bytes());
                     }
                     replies.push(build_frame(0x5A, &p));
                 }
             }
-            // 0x5B: Write Scene Register Chunk [slot, count, start_hi, start_lo, vals...]
+            // 0x5B: Write Scene Register Chunk [slot, count, start_hi, start_lo, vals...] (supports base + RD ext 0x2000+)
             0x5B => {
                 if payload.len() >= 4 {
                     let slot = payload[0].clamp(1, 16);
                     let count = payload[1] as usize;
-                    let start = u16::from_be_bytes([payload[2], payload[3]]) as usize;
-                    let sc = &mut self.scenes[(slot - 1) as usize];
+                    let start = u16::from_be_bytes([payload[2], payload[3]]);
+                    let idx = (slot - 1) as usize;
                     for i in 0..count {
                         let off = 4 + i * 2;
-                        if off + 2 <= payload.len() && start + i < sc.len() {
-                            sc[start + i] = u16::from_be_bytes([payload[off], payload[off + 1]]);
+                        if off + 2 <= payload.len() {
+                            let r = start.wrapping_add(i as u16);
+                            let val = u16::from_be_bytes([payload[off], payload[off + 1]]);
+                            if (EXT_REG_BASE..=EXT_REG_END).contains(&r) {
+                                let ei = (r - EXT_REG_BASE) as usize;
+                                if ei < self.ext_scenes[idx].len() {
+                                    self.ext_scenes[idx][ei] = val;
+                                }
+                            } else if (r as usize) < self.scenes[idx].len() {
+                                self.scenes[idx][r as usize] = val;
+                            }
                         }
                     }
                     // Official ACK @ 0x469D04 expects [slot, count, start_hi, start_lo]
@@ -955,6 +1377,7 @@ impl EmulatorCore {
                 let slot = payload.first().copied().unwrap_or(1).clamp(1, 16);
                 if slot == self.active_scene {
                     self.regs = self.scenes[(slot - 1) as usize].clone();
+                    self.ext_regs = self.ext_scenes[(slot - 1) as usize].clone();
                 }
                 self.persist_scenes();
                 replies.push(build_frame(0x5C, &[slot]));
@@ -998,9 +1421,22 @@ impl EmulatorCore {
                     replies.push(build_frame(0x5E, &payload[0..2]));
                 }
             }
-            // 0x63: System / Global Config Register Write ACK
+            // 0x63: Hardware Panel LEDs Sync (DUONN-RD 1.0.3 `leds 0x63:`)
             0x63 => {
+                self.last_led_mask = payload
+                    .iter()
+                    .take(8)
+                    .map(|b| format!("{:02X}", b))
+                    .collect::<Vec<_>>()
+                    .join(" ");
                 replies.push(build_frame(0x63, payload));
+                self.push_log(
+                    proto,
+                    peer,
+                    cmd,
+                    format!("LEDS PAINEL (0x63): {}", self.last_led_mask),
+                    raw_frame,
+                );
             }
             // 0x6A: Read Scene Title [slot]
             0x6A => {
@@ -1512,6 +1948,26 @@ impl eframe::App for EmulatorApp {
                         .size(15.0)
                         .color(egui::Color32::from_rgb(0, 216, 255)),
                 );
+                let cur_sim = self.core.lock().unwrap().sim_layout;
+                for (fl, short_lbl) in [
+                    (FirmwareLayout::DuonnRd103, "FW: RD 1.0.3"),
+                    (FirmwareLayout::Ax24e2511, "FW: 25.11"),
+                    (FirmwareLayout::Legacy, "FW: Legado"),
+                ] {
+                    if ui
+                        .add(
+                            egui::Button::new(short_lbl).fill(if cur_sim == fl {
+                                egui::Color32::from_rgb(0, 145, 195)
+                            } else {
+                                egui::Color32::from_rgb(40, 50, 68)
+                            }),
+                        )
+                        .on_hover_text("Alterna o firmware simulado para testar retrocompatibilidade dos apps!")
+                        .clicked()
+                    {
+                        self.core.lock().unwrap().sim_layout = fl;
+                    }
+                }
                 ui.separator();
                 ui.label(
                     egui::RichText::new(format!("IP: {}", self.local_ip))
@@ -1578,6 +2034,94 @@ impl eframe::App for EmulatorApp {
                     c.serial_status = "USB/COM Desligada".to_string();
                 }
                 ui.label(egui::RichText::new(format!("{} | {}", ser_st, loaded_src)).size(10.5).color(egui::Color32::GRAY));
+            });
+
+            // DUONN-RD 1.0.3 Extended State & Hardware Controls Strip
+            let (wifi_on, lock_on, sck_on, solo_mix, lamp_val, ext_wr, led_mask) = {
+                let c = self.core.lock().unwrap();
+                (
+                    c.wifi_enabled,
+                    c.panel_locked,
+                    c.scene_key_lock,
+                    c.is_solo_mode_mix(),
+                    c.panel_lamp,
+                    c.ext_writes_count,
+                    c.last_led_mask.clone(),
+                )
+            };
+            ui.add_space(2.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new("RD 1.0.3:")
+                        .strong()
+                        .size(11.0)
+                        .color(egui::Color32::from_rgb(0, 205, 245)),
+                );
+                if ui
+                    .add(
+                        egui::Button::new(if solo_mix { "Solo: MIX (0x2008=1)" } else { "Solo: LAST (0x2008=0)" })
+                            .fill(if solo_mix {
+                                egui::Color32::from_rgb(30, 120, 180)
+                            } else {
+                                egui::Color32::from_rgb(55, 70, 95)
+                            }),
+                    )
+                    .clicked()
+                {
+                    self.core.lock().unwrap().set_solo_mode_mix(!solo_mix, None);
+                }
+                if ui.button("Clear Solo (0x2009)").clicked() {
+                    self.core.lock().unwrap().clear_all_solos(None);
+                }
+                if ui
+                    .add(
+                        egui::Button::new(if wifi_on { "Wi-Fi: ON" } else { "Wi-Fi: OFF" })
+                            .fill(if wifi_on {
+                                egui::Color32::from_rgb(32, 140, 82)
+                            } else {
+                                egui::Color32::from_rgb(130, 48, 48)
+                            }),
+                    )
+                    .clicked()
+                {
+                    let mut c = self.core.lock().unwrap();
+                    c.wifi_enabled = !c.wifi_enabled;
+                }
+                if ui
+                    .add(
+                        egui::Button::new(if lock_on { "Painel: LOCK" } else { "Painel: LIVRE" })
+                            .fill(if lock_on {
+                                egui::Color32::from_rgb(185, 70, 45)
+                            } else {
+                                egui::Color32::from_rgb(48, 62, 82)
+                            }),
+                    )
+                    .clicked()
+                {
+                    self.core.lock().unwrap().set_panel_locked(!lock_on, None);
+                }
+                if ui
+                    .add(
+                        egui::Button::new(if sck_on { "SceneKey: LOCK" } else { "SceneKey: LIVRE" })
+                            .fill(if sck_on {
+                                egui::Color32::from_rgb(180, 110, 35)
+                            } else {
+                                egui::Color32::from_rgb(48, 62, 82)
+                            }),
+                    )
+                    .clicked()
+                {
+                    let mut c = self.core.lock().unwrap();
+                    c.scene_key_lock = !c.scene_key_lock;
+                }
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Lamp: {}% | Ext 0x2000+ writes: {} | LEDs 0x63: {}",
+                        lamp_val, ext_wr, led_mask
+                    ))
+                    .size(10.5)
+                    .color(egui::Color32::LIGHT_GRAY),
+                );
             });
             ui.add_space(4.0);
         });

@@ -32,22 +32,35 @@ pub const DUONN_FACTORY_IPS: [(&str, &str); 4] = [
     ("172.14.30.1", "Axios 32"),
 ];
 
-/// Register count used by the newer `AX24E.25.11.01.001` software/firmware (0xDBE = 3518)
+/// Register count used by the newer `AX24E.25.11.01.001` & `DUONN-RD 1.0.3` base bank (0xDBE = 3518)
 pub const AX24E_NUM_REGS: usize = 0xDBE;
+
+/// Extended Duonn RD 1.0.3 register bank (`0x2000..=0x3837`, mirrored size 0x1838)
+pub const EXT_REG_BASE: u16 = 0x2000;
+pub const EXT_REG_END: u16 = 0x3837;
+pub const EXT_REG_COUNT: usize = (EXT_REG_END - EXT_REG_BASE + 1) as usize;
+
+/// Confirmed Duonn RD 1.0.3 register IDs (from AX24E-DUONN-RD-1.0.3.APP.exe)
+pub const REG_RD_LOCK_STATUS: u16 = 0x0CE6; // 0 = UNLOCKED, 1 = LOCKED (triggers Password prompt!)
+pub const REG_RD_LIMITER_GLOBAL: u16 = 0x2001;
+pub const REG_RD_SOLO_MODE: u16 = 0x2008; // 0 = LAST SOLO, 1 = MIX SOLO
+pub const REG_RD_CLEAR_SOLO: u16 = 0x2009; // Write 1 to clear all active solos
 
 /// Mixer firmware register layout.
 ///
-/// The wire protocol (framing, CRC, opcodes, ports, KV discovery) is identical between
-/// `axios24new.exe v1.0.25.0328` and `AX24E.25.11.01.001`, but the newer firmware inserted
-/// 36 registers at 0xB2F (input/output channel mapping) and 69 registers after old 0xC00
-/// (GEQ / new FX parameters). The app model keeps the legacy 3413-register layout internally
-/// and translates indices only at the hardware / `.scn` boundary.
+/// The wire protocol (framing, CRC, opcodes, ports, KV discovery) is identical across
+/// `axios24new.exe v1.0.25.0328`, `AX24E.25.11.01.001`, and `AX24E DUONN-RD 1.0.3`.
+/// `AX24E 25.11` inserted 36 registers at 0xB2F and 69 registers after old 0xC00.
+/// `DUONN-RD 1.0.3` keeps the exact 3518-register base bank and adds the extended
+/// register bank `0x2000..=0x3837` over the same `0x03` / `0x06` opcodes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum FirmwareLayout {
     /// axios24new.exe v1.0.25.0328 (3413 registers)
     Legacy,
     /// AX24E.25.11.01.001 build 1018 (3518 registers)
     Ax24e2511,
+    /// AX24E DUONN-RD 1.0.3 (3518 base registers + 0x2000..=0x3837 extended bank)
+    DuonnRd103,
 }
 
 impl FirmwareLayout {
@@ -55,13 +68,18 @@ impl FirmwareLayout {
         match self {
             FirmwareLayout::Legacy => "Legado v1.0.25.0328 (3413 regs)",
             FirmwareLayout::Ax24e2511 => "AX24E 25.11.01.001 (3518 regs)",
+            FirmwareLayout::DuonnRd103 => "AX24E DUONN-RD 1.0.3 (3518 + Ext 0x2000)",
         }
+    }
+
+    pub fn is_duonn_rd(self) -> bool {
+        matches!(self, FirmwareLayout::DuonnRd103)
     }
 
     pub fn num_regs(self) -> usize {
         match self {
             FirmwareLayout::Legacy => NUM_REGS,
-            FirmwareLayout::Ax24e2511 => AX24E_NUM_REGS,
+            FirmwareLayout::Ax24e2511 | FirmwareLayout::DuonnRd103 => AX24E_NUM_REGS,
         }
     }
 
@@ -69,7 +87,7 @@ impl FirmwareLayout {
     pub fn to_device(self, reg: u16) -> u16 {
         match self {
             FirmwareLayout::Legacy => reg,
-            FirmwareLayout::Ax24e2511 => {
+            FirmwareLayout::Ax24e2511 | FirmwareLayout::DuonnRd103 => {
                 if reg < 0xB2F {
                     reg
                 } else if reg <= 0xC00 {
@@ -82,11 +100,14 @@ impl FirmwareLayout {
     }
 
     /// Converts a device register index back into the internal (legacy) index.
-    /// Returns `None` for registers that only exist on the newer firmware.
+    /// Returns `None` for registers that only exist on the newer firmware or in the `0x2000+` extended bank.
     pub fn from_device(self, reg: u16) -> Option<u16> {
+        if reg >= EXT_REG_BASE {
+            return None;
+        }
         let r = match self {
             FirmwareLayout::Legacy => reg,
-            FirmwareLayout::Ax24e2511 => {
+            FirmwareLayout::Ax24e2511 | FirmwareLayout::DuonnRd103 => {
                 if reg < 0xB2F {
                     reg
                 } else if reg < 0xB53 {
@@ -110,7 +131,9 @@ impl FirmwareLayout {
     /// Best-effort detection from the KV discovery reply (`DEVNAME=` / `FW_VER=`)
     pub fn detect(dev_name: &str, fw_version: &str) -> Option<FirmwareLayout> {
         let s = format!("{} {}", dev_name, fw_version).to_ascii_uppercase();
-        if s.contains("AX24E") || s.contains("AXIOS24E") || s.contains("25.11") {
+        if s.contains("DUONN-RD") || s.contains("DUONN_RD") || s.contains("RD 1.0") || s.contains("RD-1.0") {
+            Some(FirmwareLayout::DuonnRd103)
+        } else if s.contains("AX24E") || s.contains("AXIOS24E") || s.contains("25.11") {
             Some(FirmwareLayout::Ax24e2511)
         } else if s.contains("1.0.25.0328") {
             Some(FirmwareLayout::Legacy)
@@ -184,10 +207,10 @@ pub fn build_param_write_frame(pairs: &[(u16, u16)]) -> Vec<u8> {
     build_frame(0x03, &payload)
 }
 
-/// Builds the parameter read request frame (opcode 0x06) for a list of reg_idx (fcn.0045a8e0)
+/// Builds the parameter read request frame (opcode 0x06) for a list of reg_idx (up to 0x78 = 120 regs in RD 1.0.3)
 pub fn build_param_read_frame(regs: &[u16]) -> Vec<u8> {
     let mut payload = Vec::with_capacity(regs.len() * 2);
-    for &reg in regs.iter().take(0x3C) {
+    for &reg in regs.iter().take(0x78) {
         payload.extend_from_slice(&reg.to_be_bytes());
     }
     build_frame(0x06, &payload)
@@ -300,6 +323,8 @@ pub struct OfficialSceneFile {
     pub name: String,
     pub text: Vec<String>,
     pub regs: [u16; NUM_REGS],
+    pub ext_regs: Vec<(u16, u16)>,
+    pub detected_layout: FirmwareLayout,
 }
 
 fn extract_json_string(src: &str, key: &str) -> Option<String> {
@@ -386,16 +411,22 @@ pub fn decode_official_scn(bytes: &[u8]) -> Option<OfficialSceneFile> {
         }
         i += 8;
     }
-    // Scenes saved by AX24E 25.11 contain 3518 registers (indices above legacy 0xD54)
-    let layout = if pairs.iter().any(|&(r, _)| r as usize >= NUM_REGS) {
+    // Auto-detect all 3 scene generations: Legacy (3413), AX24E 25.11 (3518), DUONN-RD 1.0.3 ("duonn_rd":1 or >= 0x2000)
+    let has_rd_flag = json_str.contains("\"duonn_rd\"") || pairs.iter().any(|&(r, _)| r >= EXT_REG_BASE);
+    let layout = if has_rd_flag {
+        FirmwareLayout::DuonnRd103
+    } else if pairs.iter().any(|&(r, _)| r as usize >= NUM_REGS) {
         FirmwareLayout::Ax24e2511
     } else {
         FirmwareLayout::Legacy
     };
     let mut regs = DEFAULT_REGS;
+    let mut ext_regs = Vec::new();
     let mut parsed_count = 0usize;
     for (reg, val) in pairs {
-        if let Some(r) = layout.from_device(reg) {
+        if reg >= EXT_REG_BASE {
+            ext_regs.push((reg, val));
+        } else if let Some(r) = layout.from_device(reg) {
             regs[r as usize] = val;
             parsed_count += 1;
         }
@@ -407,7 +438,13 @@ pub fn decode_official_scn(bytes: &[u8]) -> Option<OfficialSceneFile> {
     let name = extract_json_string(json_str, "name").unwrap_or_else(|| "Imported".to_string());
     let text = extract_json_string_array(json_str, "text");
 
-    Some(OfficialSceneFile { name, text, regs })
+    Some(OfficialSceneFile {
+        name,
+        text,
+        regs,
+        ext_regs,
+        detected_layout: layout,
+    })
 }
 
 /// Encodes a scene into the official Duonn `axios24new.exe` `.scn` format (compatible with original software)
@@ -420,9 +457,9 @@ pub fn encode_official_scn(
 ) -> Vec<u8> {
     use std::fmt::Write;
     let n = layout.num_regs();
-    // Fill a full device-layout image; initialize 1-to-1 I/O channel mapping (0xB2F..0xB52) for AX24E
+    // Fill a full device-layout image; initialize 1-to-1 I/O channel mapping (0xB2F..0xB52) for AX24E / DUONN-RD
     let mut dev = vec![0u16; n];
-    if matches!(layout, FirmwareLayout::Ax24e2511) {
+    if matches!(layout, FirmwareLayout::Ax24e2511 | FirmwareLayout::DuonnRd103) {
         for i in 0..26 {
             dev[0xB2F + i] = (i + 1) as u16;
         }
@@ -445,12 +482,18 @@ pub fn encode_official_scn(
         .iter()
         .map(|s| format!("\"{}\"", esc(s)))
         .collect();
+    let rd_suffix = if layout.is_duonn_rd() {
+        ",\"duonn_rd\":1"
+    } else {
+        ""
+    };
     let json = format!(
-        "{{\"code\":\"0xE001\",\"type\":\"0x21\",\"magic\":28581,\"scenes\":[{{\"num\":{},\"name\":\"{}\",\"text\":[{}],\"data\":\"{}\",\"magic\":584}}]}}",
+        "{{\"code\":\"0xE001\",\"type\":\"0x21\",\"magic\":28581,\"scenes\":[{{\"num\":{},\"name\":\"{}\",\"text\":[{}],\"data\":\"{}\",\"magic\":584}}]{}}}",
         scene_num,
         esc(scene_name),
         text_json.join(","),
-        data_hex
+        data_hex,
+        rd_suffix
     );
     json.as_bytes()
         .iter()
@@ -491,6 +534,7 @@ pub enum NetEvent {
     ChannelName { ch: usize, name: String },
     SceneName { slot: usize, name: String },
     RtaLevels(Vec<u8>),
+    KvReply(String),
     DeviceDiscovered(DiscoveredDevice),
     Connected(String),
     Error(String),
@@ -844,6 +888,27 @@ impl HardwareLink {
         }
     }
 
+    /// Writes a raw device register address directly (e.g. Duonn RD 1.0.3 extended bank `0x2000..=0x3837` or `0x0CE6`)
+    pub fn send_raw_device_reg(&self, dev_reg: u16, val: u16) {
+        if !matches!(self.mode, ConnectionMode::Demo) {
+            self.send_frame(build_param_write_frame(&[(dev_reg, val)]));
+        }
+    }
+
+    /// Reads raw device register addresses directly via opcode `0x06`
+    pub fn read_raw_device_regs(&self, regs: &[u16]) {
+        if !matches!(self.mode, ConnectionMode::Demo) && !regs.is_empty() {
+            self.send_frame(build_param_read_frame(regs));
+        }
+    }
+
+    /// Sends a KV query (`0x39`) or set (`0x3A`) frame
+    pub fn send_kv(&self, kv_text: &str, is_set: bool) {
+        if !matches!(self.mode, ConnectionMode::Demo) {
+            self.send_frame(build_kv_frame(kv_text, is_set));
+        }
+    }
+
     /// Sends all DSP registers to the hardware in safe 24-register frames so offline edits sync completely
     pub fn sync_all_registers(&self, regs: &[u16; NUM_REGS]) {
         if matches!(self.mode, ConnectionMode::Demo) {
@@ -887,6 +952,26 @@ impl HardwareLink {
         for slot in 1..=16u8 {
             self.send_frame(build_frame(0x04, &[slot]));
         }
+        // Universal KV handshake (safe on ALL firmware versions: Legacy v1.0.25, AX24E 25.11, and DUONN-RD 1.0.3)
+        self.send_frame(build_kv_frame("DEVNAME=\nFW_VER=\nSCENEKEYLOCK=\n", false));
+        // Only query extended 0x2000+ registers & RD-specific KV keys if already known to be DUONN-RD 1.0.3
+        if self.firmware_layout.is_duonn_rd() {
+            self.read_duonn_rd_status();
+        }
+    }
+
+    /// Queries Duonn RD 1.0.3 extended status registers (`0x0CE6`, `0x2001`, `0x2008`) & RD KV keys.
+    /// NEVER called on Legacy or AX24E 25.11 firmwares so older consoles never receive out-of-bounds reads!
+    pub fn read_duonn_rd_status(&self) {
+        if matches!(self.mode, ConnectionMode::Demo) || !self.firmware_layout.is_duonn_rd() {
+            return;
+        }
+        self.send_frame(build_param_read_frame(&[
+            REG_RD_LOCK_STATUS,
+            REG_RD_LIMITER_GLOBAL,
+            REG_RD_SOLO_MODE,
+        ]));
+        self.send_frame(build_kv_frame("WIFI_EN=\nLOCK=\n", false));
     }
 
     pub fn poll_events(&self) -> Vec<NetEvent> {
@@ -983,14 +1068,22 @@ fn handle_incoming_bytes(data: &[u8], src: Option<SocketAddr>, tx: &Sender<NetEv
                     let _ = tx.send(NetEvent::RtaLevels(payload[2..].to_vec()));
                 }
             }
-            // Discovery / KV info response (opcode 0x00 binary or 0x39 KV text)
-            0x39 | 0x00 => {
-                if let (Some(addr), Some((name, fw))) = (src, parse_discovery_reply(cmd, payload)) {
-                    let _ = tx.send(NetEvent::DeviceDiscovered(DiscoveredDevice {
-                        name,
-                        ip: addr.ip().to_string(),
-                        fw_version: fw,
-                    }));
+            // Discovery / KV info response (opcode 0x00 binary, 0x39 KV query reply, 0x3A KV set reply)
+            0x39 | 0x3A | 0x00 => {
+                if cmd == 0x39 || cmd == 0x3A {
+                    let txt = String::from_utf8_lossy(payload).to_string();
+                    if !txt.trim().is_empty() {
+                        let _ = tx.send(NetEvent::KvReply(txt));
+                    }
+                }
+                if cmd != 0x3A {
+                    if let (Some(addr), Some((name, fw))) = (src, parse_discovery_reply(cmd, payload)) {
+                        let _ = tx.send(NetEvent::DeviceDiscovered(DiscoveredDevice {
+                            name,
+                            ip: addr.ip().to_string(),
+                            fw_version: fw,
+                        }));
+                    }
                 }
             }
             _ => {}

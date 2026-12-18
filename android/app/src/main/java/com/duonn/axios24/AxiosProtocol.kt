@@ -24,13 +24,23 @@ val DUONN_FACTORY_IPS = listOf(
     "172.14.30.1" to "Axios 32"
 )
 
+const val EXT_REG_BASE = 0x2000
+const val EXT_REG_END = 0x3837
+const val REG_RD_LOCK_STATUS = 0x0CE6
+const val REG_RD_LIMITER_GLOBAL = 0x2001
+const val REG_RD_SOLO_MODE = 0x2008
+const val REG_RD_CLEAR_SOLO = 0x2009
+
 enum class FirmwareLayout(val label: String, val numRegs: Int) {
+    DUONN_RD_103("AX24E DUONN-RD 1.0.3 (3518 + Ext)", AX24E_NUM_REGS),
     AX24E_2511("AX24E 25.11.01.001 (3518 regs)", AX24E_NUM_REGS),
     LEGACY("Legado v1.0.25.0328 (3413 regs)", NUM_REGS);
 
+    val isDuonnRd: Boolean get() = this == DUONN_RD_103
+
     fun toDevice(reg: Int): Int = when (this) {
         LEGACY -> reg
-        AX24E_2511 -> when {
+        AX24E_2511, DUONN_RD_103 -> when {
             reg < 0xB2F -> reg
             reg <= 0xC00 -> reg + 0x24
             else -> reg + 0x69
@@ -38,9 +48,10 @@ enum class FirmwareLayout(val label: String, val numRegs: Int) {
     }
 
     fun fromDevice(reg: Int): Int? {
+        if (reg >= EXT_REG_BASE) return null
         val r = when (this) {
             LEGACY -> reg
-            AX24E_2511 -> when {
+            AX24E_2511, DUONN_RD_103 -> when {
                 reg < 0xB2F -> reg
                 reg < 0xB53 -> return null
                 reg <= 0xC24 -> reg - 0x24
@@ -55,6 +66,7 @@ enum class FirmwareLayout(val label: String, val numRegs: Int) {
         fun detect(devName: String, fwVer: String): FirmwareLayout? {
             val s = "$devName $fwVer".uppercase()
             return when {
+                s.contains("DUONN-RD") || s.contains("DUONN_RD") || s.contains("RD 1.0") || s.contains("RD-1.0") -> DUONN_RD_103
                 s.contains("AX24E") || s.contains("AXIOS24E") || s.contains("25.11") -> AX24E_2511
                 s.contains("1.0.25.0328") -> LEGACY
                 else -> null
@@ -139,7 +151,7 @@ object AxiosProtocol {
     }
 
     fun buildParamReadFrame(regs: List<Int>): ByteArray {
-        val count = regs.size.coerceAtMost(0x3C)
+        val count = regs.size.coerceAtMost(0x78)
         val payload = ByteArray(count * 2)
         for (i in 0 until count) {
             val reg = regs[i]

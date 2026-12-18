@@ -1176,7 +1176,13 @@ void render_edit_channel_page(Axios24State& state) {
                 dl->AddLine(v2(db2x(-18.0f), ba.y), v2(db2x(-18.0f), ba.y + 10.0f), rgba(255, 255, 255), 1.5f);
 
                 bool p48 = state.input_phantom_48v(ch);
-                if (draw_pill_button("+48V##ed", p48, rgba(231, 76, 60), v2(48, 20))) state.set_input_phantom_48v(ch, !p48);
+                if (draw_pill_button("+48V##ed", p48, rgba(231, 76, 60), v2(48, 20), "Phantom Power +48V (pede confirmação ao ligar por segurança)")) {
+                    if (p48) {
+                        state.set_input_phantom_48v(ch, false);
+                    } else {
+                        state.pending_phantom_ch = ch;
+                    }
+                }
                 ImGui::SameLine();
                 bool inv = state.input_phase_invert(ch);
                 if (draw_pill_button("\xC3\x98 FASE##ed", inv, rgba(243, 156, 18), v2(62, 20))) state.set_input_phase_invert(ch, !inv);
@@ -2439,7 +2445,44 @@ void render_settings_page(Axios24State& state) {
             ImGui::SetNextItemWidth(220.0f);
             input_text_std("Nome do Dispositivo", state.device_name);
             ImGui::SameLine();
-            ImGui::Text("| App C++: v%s", CURRENT_VERSION);
+            ImGui::Text("| App C++: v%s | FW: %s", CURRENT_VERSION, firmware_layout_label(state.hw_link.firmware_layout));
+
+            ImGui::Separator();
+            bool rd_hw_supported = state.hw_link.mode.is_demo() || firmware_is_duonn_rd(state.hw_link.firmware_layout);
+            ImGui::TextColored(to_vec4(rgba(0, 205, 245)), "Controles de Hardware & Retrocompatibilidade (Legado / 25.11 / DUONN-RD 1.0.3)");
+            if (!rd_hw_supported) {
+                ImGui::TextColored(to_vec4(rgba(241, 196, 15)),
+                                   "Modo Retrocompatível Ativo (%s): Solo Mode e Tecla Cenas funcionam normalmente; Wi-Fi/Lock HW/Lamp desativados p/ proteger firmwares anteriores.",
+                                   firmware_layout_label(state.hw_link.firmware_layout));
+            }
+            ImGui::BeginDisabled(!rd_hw_supported);
+            if (draw_pill_button(state.hw_wifi_enabled ? "Wi-Fi Mesa: ON" : "Wi-Fi Mesa: OFF",
+                                 state.hw_wifi_enabled, rgba(39, 174, 96), v2(130, 26))) {
+                state.set_hw_wifi_enabled(!state.hw_wifi_enabled);
+            }
+            ImGui::SameLine();
+            if (draw_pill_button(state.hw_panel_locked ? "Painel Físico: TRAVADO" : "Painel Físico: LIVRE",
+                                 state.hw_panel_locked, rgba(231, 76, 60), v2(175, 26))) {
+                state.set_hw_panel_lock(!state.hw_panel_locked, state.stored_password);
+            }
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            if (draw_pill_button(state.scene_key_lock ? "Tecla Cenas: TRAVADA" : "Tecla Cenas: LIVRE",
+                                 state.scene_key_lock, rgba(230, 126, 34), v2(165, 26))) {
+                state.set_hw_scene_key_lock(!state.scene_key_lock);
+            }
+            ImGui::SameLine();
+            if (draw_pill_button(state.solo_mode_mix ? "Solo Mode: MIX" : "Solo Mode: LAST",
+                                 state.solo_mode_mix, rgba(52, 152, 219), v2(140, 26))) {
+                state.set_solo_mode_mix(!state.solo_mode_mix);
+            }
+            ImGui::BeginDisabled(!rd_hw_supported);
+            int lamp_i = static_cast<int>(state.hw_panel_lamp);
+            ImGui::SetNextItemWidth(260.0f);
+            if (ImGui::SliderInt("Lâmpada do Painel (Panel Lamp %)", &lamp_i, 0, 100, "%d%%")) {
+                state.set_hw_panel_lamp(static_cast<uint8_t>(std::clamp(lamp_i, 0, 100)));
+            }
+            ImGui::EndDisabled();
 
             ImGui::Separator();
             ImGui::TextColored(to_vec4(rgba(0, 200, 245)), "Atualização Automática (GitHub: %s — Versão Atual: v%s)",
@@ -2572,9 +2615,10 @@ void render_connect_modal(Axios24State& state) {
         }
 
         ImGui::TextUnformatted("Firmware da Mesa:");
-        ImGui::SameLine();
-        for (FirmwareLayout fl : {FirmwareLayout::Ax24e2511, FirmwareLayout::Legacy}) {
-            if (fl == FirmwareLayout::Legacy) ImGui::SameLine();
+        bool first_fl = true;
+        for (FirmwareLayout fl : {FirmwareLayout::DuonnRd103, FirmwareLayout::Ax24e2511, FirmwareLayout::Legacy}) {
+            if (!first_fl) ImGui::SameLine();
+            first_fl = false;
             if (draw_pill_button(firmware_layout_label(fl), state.hw_link.firmware_layout == fl, rgba(0, 145, 195), v2(235, 25))) {
                 state.hw_link.firmware_layout = fl;
             }
@@ -2984,8 +3028,13 @@ void render_app(Axios24State& state, ImTextureID ferris_logo_tex) {
         }
         ImGui::SameLine(0, 4);
         bool any_solo = state.any_channel_soloed();
-        if (draw_pill_button("CLR SOLO", any_solo, rgba(243, 156, 18), v2(each_w, 19), "Desativa todos os Solos ativos")) {
+        if (draw_pill_button("CLR SOLO", any_solo, rgba(243, 156, 18), v2(each_w, 19), "Desativa todos os Solos ativos (0x2009 em RD 1.0.3)")) {
             state.clear_all_solos();
+        }
+        if (draw_pill_button(state.solo_mode_mix ? "SOLO: MIX (Múltiplo)" : "SOLO: LAST (Exclusivo)",
+                             state.solo_mode_mix, rgba(52, 152, 219), v2(avail_dw, 17),
+                             "DUONN-RD 1.0.3 (0x2008): alterna entre LAST SOLO e MIX SOLO")) {
+            state.set_solo_mode_mix(!state.solo_mode_mix);
         }
 
         bool lr_linked = state.is_output_stereo_linked(8);
@@ -3046,6 +3095,29 @@ void render_app(Axios24State& state, ImTextureID ferris_logo_tex) {
     if (state.show_connect_modal) render_connect_modal(state);
     if (state.show_update_modal) render_update_modal(state);
     if (state.show_soundcheck_wizard) render_soundcheck_wizard(state);
+    if (state.pending_phantom_ch.has_value()) {
+        size_t ch = *state.pending_phantom_ch;
+        ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Always, v2(0.5f, 0.5f));
+        ImGui::SetNextWindowSize(v2(390.0f, 0.0f), ImGuiCond_Always);
+        if (ImGui::Begin("Confirmar Phantom Power +48V##p48modal", nullptr,
+                         ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_AlwaysAutoResize)) {
+            std::string ch_name = state.channel_name(SelectedChannel::Input(ch));
+            ImGui::TextWrapped("Deseja ligar +48V Phantom Power no canal %s (CH%zu)?", ch_name.c_str(), ch + 1);
+            ImGui::Spacing();
+            ImGui::TextColored(to_vec4(rgba(241, 196, 15)),
+                               "Atenção: verifique se o microfone ou Direct Box suporta +48V.");
+            ImGui::Spacing();
+            if (colored_button("Ligar +48V", rgba(231, 76, 60), rgba(255, 255, 255), v2(130, 30))) {
+                state.set_input_phantom_48v(ch, true);
+                state.pending_phantom_ch.reset();
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Cancelar", v2(100, 30))) {
+                state.pending_phantom_ch.reset();
+            }
+        }
+        ImGui::End();
+    }
 }
 
 } // namespace axios24::ui

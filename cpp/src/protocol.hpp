@@ -40,10 +40,22 @@ inline constexpr std::array<FactoryIpInfo, 4> DUONN_FACTORY_IPS = {{
     {"172.14.30.1", "Axios 32"},
 }};
 
+inline constexpr uint16_t EXT_REG_BASE = 0x2000;
+inline constexpr uint16_t EXT_REG_END = 0x3837;
+inline constexpr uint16_t REG_RD_LOCK_STATUS = 0x0CE6;
+inline constexpr uint16_t REG_RD_LIMITER_GLOBAL = 0x2001;
+inline constexpr uint16_t REG_RD_SOLO_MODE = 0x2008;
+inline constexpr uint16_t REG_RD_CLEAR_SOLO = 0x2009;
+
 enum class FirmwareLayout : int {
     Legacy = 0,
-    Ax24e2511 = 1
+    Ax24e2511 = 1,
+    DuonnRd103 = 2
 };
+
+inline bool firmware_is_duonn_rd(FirmwareLayout layout) {
+    return layout == FirmwareLayout::DuonnRd103;
+}
 
 const char* firmware_layout_label(FirmwareLayout layout);
 size_t firmware_layout_num_regs(FirmwareLayout layout);
@@ -97,6 +109,8 @@ struct OfficialSceneFile {
     std::string name;
     std::vector<std::string> text;
     std::array<uint16_t, NUM_REGS> regs{};
+    std::vector<std::pair<uint16_t, uint16_t>> ext_regs;
+    FirmwareLayout detected_layout = FirmwareLayout::Legacy;
 };
 
 std::optional<OfficialSceneFile> decode_official_scn(const std::vector<uint8_t>& bytes);
@@ -162,6 +176,7 @@ enum class NetEventKind {
     ChannelName,
     SceneName,
     RtaLevels,
+    KvReply,
     DeviceDiscovered,
     Connected,
     Error
@@ -189,8 +204,12 @@ public:
 
     void send_frame(std::vector<uint8_t> frame);
     void send_param(uint16_t reg, uint16_t val);
+    void send_raw_device_reg(uint16_t dev_reg, uint16_t val);
+    void read_raw_device_regs(const std::vector<uint16_t>& regs);
+    void send_kv(const std::string& kv_text, bool is_set);
     void sync_all_registers(const std::array<uint16_t, NUM_REGS>& regs);
     void read_all_registers();
+    void read_duonn_rd_status();
 
     std::vector<NetEvent> poll_events();
 

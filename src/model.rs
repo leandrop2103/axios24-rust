@@ -538,6 +538,14 @@ pub struct Axios24State {
     pub update_checking: bool,
     pub update_downloading: bool,
     pub show_update_modal: bool,
+
+    // Duonn RD 1.0.3 Extended Bank (`0x2000..=0x3837`) & Hardware System State
+    pub ext_regs: std::collections::HashMap<u16, u16>,
+    pub solo_mode_mix: bool,
+    pub hw_wifi_enabled: bool,
+    pub hw_panel_locked: bool,
+    pub hw_panel_lamp: u8,
+    pub pending_phantom_ch: Option<usize>,
     pub update_check_rx: Option<std::sync::mpsc::Receiver<Result<Option<crate::updater::ReleaseUpdateInfo>, String>>>,
     pub update_apply_rx: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
 }
@@ -683,6 +691,12 @@ impl Axios24State {
             show_update_modal: false,
             update_check_rx: None,
             update_apply_rx: None,
+            ext_regs: std::collections::HashMap::new(),
+            solo_mode_mix: false,
+            hw_wifi_enabled: true,
+            hw_panel_locked: false,
+            hw_panel_lamp: 80,
+            pending_phantom_ch: None,
         };
         state.load_user_prefs();
         state.refresh_discovery();
@@ -707,6 +721,108 @@ impl Axios24State {
             self.regs[reg] = val;
             self.hw_link.send_param(reg as u16, val);
         }
+    }
+
+    /// Reads a Duonn RD 1.0.3 extended register (`0x2000..=0x3837`)
+    pub fn get_ext_reg(&self, dev_reg: u16) -> u16 {
+        self.ext_regs.get(&dev_reg).copied().unwrap_or(0)
+    }
+
+    /// Writes a Duonn RD 1.0.3 extended register (`0x2000..=0x3837`) — only sent on wire when layout is DuonnRd103
+    pub fn set_ext_reg(&mut self, dev_reg: u16, val: u16) {
+        self.ext_regs.insert(dev_reg, val);
+        if self.hw_link.firmware_layout.is_duonn_rd() {
+            self.hw_link.send_raw_device_reg(dev_reg, val);
+        }
+    }
+
+    /// Sets Solo Mode (`false` = LAST SOLO exclusivo, `true` = MIX SOLO acumulativo).
+    /// On DUONN-RD 1.0.3, writes hardware register `0x2008`; on older firmwares (Legacy / 25.11), runs seamlessly via software fallback!
+    pub fn set_solo_mode_mix(&mut self, mix: bool) {
+        self.solo_mode_mix = mix;
+        if self.hw_link.firmware_layout.is_duonn_rd() {
+            self.set_ext_reg(crate::protocol::REG_RD_SOLO_MODE, if mix { 1 } else { 0 });
+        }
+        self.toast(if mix {
+            "Solo Mode: MIX SOLO (vários solos ao mesmo tempo)"
+        } else {
+            "Solo Mode: LAST SOLO (novo solo substitui o anterior)"
+        });
+    }
+
+    /// Toggles the console's internal Wi-Fi radio (`WIFI_EN=on` / `off`, exclusive to RD 1.0.3)
+    pub fn set_hw_wifi_enabled(&mut self, on: bool) {
+        if !matches!(self.hw_link.mode, crate::protocol::ConnectionMode::Demo)
+            && !self.hw_link.firmware_layout.is_duonn_rd()
+        {
+            self.toast("Controle de rádio Wi-Fi exige firmware DUONN-RD 1.0.3 na mesa.");
+            return;
+        }
+        self.hw_wifi_enabled = on;
+        self.hw_link.send_kv(if on { "WIFI_EN=on\n" } else { "WIFI_EN=off\n" }, true);
+        self.toast(if on {
+            "Wi-Fi da mesa: LIGADO (WIFI_EN=on)"
+        } else {
+            "Wi-Fi da mesa: DESLIGADO (WIFI_EN=off)"
+        });
+    }
+
+    /// Locks or unlocks the physical console panel (`CMD=FORCELOCK` / `CMD=CHGLOCK` + `0x0CE6`, exclusive to RD 1.0.3)
+    pub fn set_hw_panel_lock(&mut self, locked: bool, pwd: &str) {
+        if !matches!(self.hw_link.mode, crate::protocol::ConnectionMode::Demo)
+            && !self.hw_link.firmware_layout.is_duonn_rd()
+        {
+            self.toast("Trava remota do painel físico exige firmware DUONN-RD 1.0.3 (use o botão LOCK do topo p/ travar o App).");
+            return;
+        }
+        self.hw_panel_locked = locked;
+        if locked {
+            self.hw_link.send_kv("CMD=FORCELOCK\nLOCK=ON\n", true);
+        } else {
+            let cmd = format!("CMD=CHGLOCK\nPWD={}\nLOCK=OFF\n", pwd);
+            self.hw_link.send_kv(&cmd, true);
+        }
+        self.hw_link
+            .send_raw_device_reg(crate::protocol::REG_RD_LOCK_STATUS, if locked { 1 } else { 0 });
+        self.toast(if locked {
+            "Painel físico da mesa TRAVADO (LOCK=ON)"
+        } else {
+            "Painel físico da mesa DESTRAVADO (LOCK=OFF)"
+        });
+    }
+
+    /// Locks or unlocks the physical Scene key — backward-compatible with Legacy/25.11 (`1`/`0`) and RD 1.0.3 (`ON`/`OFF`)
+    pub fn set_hw_scene_key_lock(&mut self, locked: bool) {
+        self.scene_key_lock = locked;
+        let cmd = if self.hw_link.firmware_layout.is_duonn_rd() {
+            if locked {
+                "CMD=SCENEKEYLOCK\nSCENEKEYLOCK=ON\n"
+            } else {
+                "CMD=SCENEKEYLOCK\nSCENEKEYLOCK=OFF\n"
+            }
+        } else if locked {
+            "SCENEKEYLOCK=1\n"
+        } else {
+            "SCENEKEYLOCK=0\n"
+        };
+        self.hw_link.send_kv(cmd, true);
+        self.toast(if locked {
+            "Tecla Física de Cenas TRAVADA"
+        } else {
+            "Tecla Física de Cenas LIBERADA"
+        });
+    }
+
+    /// Sets the console panel lamp brightness (`0..=100%`, exclusive to RD 1.0.3)
+    pub fn set_hw_panel_lamp(&mut self, brightness: u8) {
+        if !matches!(self.hw_link.mode, crate::protocol::ConnectionMode::Demo)
+            && !self.hw_link.firmware_layout.is_duonn_rd()
+        {
+            return;
+        }
+        let b = brightness.min(100);
+        self.hw_panel_lamp = b;
+        self.hw_link.send_kv(&format!("LAMP={}\n", b), true);
     }
 
     /// Sets a channel parameter and automatically propagates to stereo-linked partner & custom link group (except Pan 0x0B)
@@ -1154,7 +1270,7 @@ impl Axios24State {
     pub fn set_comp_ratio(&mut self, group: u8, ch: usize, ratio: f32) {
         let (_, _, rt_p, _, _, _) = Self::comp_base(group);
         let scale = match self.hw_link.firmware_layout {
-            FirmwareLayout::Ax24e2511 => 100.0,
+            FirmwareLayout::Ax24e2511 | FirmwareLayout::DuonnRd103 => 100.0,
             FirmwareLayout::Legacy => 10.0,
         };
         let raw = (ratio.clamp(1.0, 20.0) * scale).round() as u16;
@@ -1472,6 +1588,40 @@ impl Axios24State {
     }
 
     pub fn set_channel_solo(&mut self, sel: SelectedChannel, solo: bool) {
+        let (group, ch) = sel.group_and_index();
+        if group == 4 {
+            return;
+        }
+        // Backward-compatible LAST SOLO fallback: on Legacy / AX24E 25.11 (or Demo mode),
+        // clear other active solos in software before activating the new solo!
+        if solo
+            && !self.solo_mode_mix
+            && (matches!(self.hw_link.mode, crate::protocol::ConnectionMode::Demo)
+                || !self.hw_link.firmware_layout.is_duonn_rd())
+        {
+            for i in 0..25 {
+                let other = SelectedChannel::Input(i);
+                if other != sel && self.channel_solo(other) {
+                    self.set_channel_solo_raw(other, false);
+                }
+            }
+            for i in 0..2 {
+                let other = SelectedChannel::Fx(i);
+                if other != sel && self.channel_solo(other) {
+                    self.set_channel_solo_raw(other, false);
+                }
+            }
+            for i in 0..10 {
+                let other = SelectedChannel::Output(i);
+                if other != sel && self.channel_solo(other) {
+                    self.set_channel_solo_raw(other, false);
+                }
+            }
+        }
+        self.set_channel_solo_raw(sel, solo);
+    }
+
+    fn set_channel_solo_raw(&mut self, sel: SelectedChannel, solo: bool) {
         let (group, ch) = sel.group_and_index();
         if group == 4 {
             return;
@@ -1996,6 +2146,9 @@ impl Axios24State {
             self.push_undo(format!("Importar {}", scn.name));
             self.save_auto_backup();
             self.regs = scn.regs;
+            for (er, ev) in scn.ext_regs {
+                self.ext_regs.insert(er, ev);
+            }
             let idx = self.active_scene_idx;
             self.scenes[idx] = scn.regs;
             if !scn.name.trim().is_empty() {
@@ -2375,6 +2528,7 @@ impl Axios24State {
             out,
             "FW_LAYOUT={}",
             match self.hw_link.firmware_layout {
+                FirmwareLayout::DuonnRd103 => "DUONN_RD",
                 FirmwareLayout::Ax24e2511 => "AX24E",
                 FirmwareLayout::Legacy => "LEGACY",
             }
@@ -2428,6 +2582,8 @@ impl Axios24State {
             } else if k == "FW_LAYOUT" {
                 self.hw_link.firmware_layout = if v.trim().eq_ignore_ascii_case("LEGACY") {
                     FirmwareLayout::Legacy
+                } else if v.trim().eq_ignore_ascii_case("DUONN_RD") {
+                    FirmwareLayout::DuonnRd103
                 } else {
                     FirmwareLayout::Ax24e2511
                 };
@@ -2612,11 +2768,27 @@ impl Axios24State {
             match ev {
                 NetEvent::ParamUpdates(pairs) => {
                     got_hw_packet = true;
-                    if pairs.iter().any(|&(r, _)| r as usize >= NUM_REGS) {
+                    if pairs.iter().any(|&(r, _)| r >= crate::protocol::EXT_REG_BASE) {
+                        self.hw_link.firmware_layout = FirmwareLayout::DuonnRd103;
+                    } else if pairs.iter().any(|&(r, _)| r as usize >= NUM_REGS)
+                        && self.hw_link.firmware_layout == FirmwareLayout::Legacy
+                    {
                         self.hw_link.firmware_layout = FirmwareLayout::Ax24e2511;
                     }
                     let layout = self.hw_link.firmware_layout;
                     for (reg, val) in pairs {
+                        // Duonn RD 1.0.3 extended bank (`0x2000..=0x3837`)
+                        if reg >= crate::protocol::EXT_REG_BASE {
+                            self.ext_regs.insert(reg, val);
+                            if reg == crate::protocol::REG_RD_SOLO_MODE {
+                                self.solo_mode_mix = val != 0;
+                            }
+                            continue;
+                        }
+                        // Only treat 0x0CE6 as lock status on DUONN-RD 1.0.3! On Legacy / AX24E 25.11, 0x0CE6 is a regular DSP register.
+                        if layout.is_duonn_rd() && reg == crate::protocol::REG_RD_LOCK_STATUS {
+                            self.hw_panel_locked = val != 0;
+                        }
                         // Real hardware per-channel VU meter registers (from AX24E @ 0x461200):
                         // 0x02..=0x0E = Inputs 0..25, 0x29..=0x2A = FX 1..2, 0x2B..=0x2F = AUX 1..8 + MAIN L/R
                         if matches!(reg, 0x02..=0x0E | 0x29..=0x2F) {
@@ -2696,6 +2868,56 @@ impl Axios24State {
                     }
                     if self.channel_meters_db[37] <= -89.0 && master_db > -89.0 {
                         self.channel_meters_db[37] = master_db;
+                    }
+                }
+                NetEvent::KvReply(text) => {
+                    got_hw_packet = true;
+                    let prev_layout = self.hw_link.firmware_layout;
+                    for line in text.lines() {
+                        if let Some((k, v)) = line.trim().split_once('=') {
+                            let ku = k.trim().to_ascii_uppercase();
+                            let vu = v.trim().to_ascii_uppercase();
+                            match ku.as_str() {
+                                "FW_VER" => {
+                                    if !v.trim().is_empty() {
+                                        self.fw_version = v.trim().to_string();
+                                        if let Some(layout) = FirmwareLayout::detect(&self.device_name, &self.fw_version) {
+                                            self.hw_link.firmware_layout = layout;
+                                        }
+                                    }
+                                }
+                                "DEVNAME" => {
+                                    if !v.trim().is_empty() {
+                                        self.device_name = v.trim().to_string();
+                                        if let Some(layout) = FirmwareLayout::detect(&self.device_name, &self.fw_version) {
+                                            self.hw_link.firmware_layout = layout;
+                                        }
+                                    }
+                                }
+                                "WIFI_EN" => {
+                                    self.hw_wifi_enabled = vu == "ON" || vu == "1" || vu == "TRUE";
+                                }
+                                "LOCK" => {
+                                    self.hw_panel_locked = vu == "ON" || vu == "1" || vu == "TRUE";
+                                }
+                                "SCENEKEYLOCK" => {
+                                    self.scene_key_lock = vu == "ON" || vu == "1" || vu == "TRUE";
+                                }
+                                "LAMP" => {
+                                    if let Ok(b) = v.trim().parse::<u8>() {
+                                        self.hw_panel_lamp = b.min(100);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    // If we just upgraded detection to DUONN-RD 1.0.3, fetch RD extended status now!
+                    if !prev_layout.is_duonn_rd() && self.hw_link.firmware_layout.is_duonn_rd() {
+                        self.hw_link.read_duonn_rd_status();
+                    }
+                    if !self.hw_link.firmware_layout.is_duonn_rd() {
+                        self.hw_panel_locked = false;
                     }
                 }
                 NetEvent::DeviceDiscovered(dev) => {
@@ -3266,6 +3488,10 @@ impl Axios24State {
     }
 
     pub fn clear_all_solos(&mut self) {
+        // On Duonn RD 1.0.3, send hardware CLEAR SOLO (`0x2009 = 1`) as well as clearing local state
+        if self.hw_link.firmware_layout.is_duonn_rd() {
+            self.hw_link.send_raw_device_reg(crate::protocol::REG_RD_CLEAR_SOLO, 1);
+        }
         for i in 0..25 {
             self.set_channel_solo(SelectedChannel::Input(i), false);
         }

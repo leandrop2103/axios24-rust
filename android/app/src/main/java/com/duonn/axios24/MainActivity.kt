@@ -985,6 +985,63 @@ fun ScenesAndNetworkScreen(vm: AxiosViewModel) {
             }
         }
 
+        // Duonn RD 1.0.3 & Backward-Compatible Hardware Controls Card
+        Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF141D2B))) {
+            val rdSupported = !vm.isConnected || vm.firmwareLayout.isDuonnRd
+            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("CONTROLES DE HARDWARE & RETROCOMPATIBILIDADE", color = Color(0xFF00E5FF), fontWeight = FontWeight.Bold)
+                if (!rdSupported) {
+                    Text(
+                        text = "Modo Retrocompatível (${vm.firmwareLayout.label}): Solo Mode e Tecla Cenas ativos; Wi-Fi/Painel/Lamp exclusivos da RD 1.0.3.",
+                        color = Color(0xFFF1C40F),
+                        fontSize = 11.sp
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    PillChip(
+                        text = if (vm.soloModeMix) "Solo: MIX" else "Solo: LAST",
+                        active = vm.soloModeMix,
+                        activeColor = Color(0xFF3498DB),
+                        onClick = { vm.updateSoloModeMix(!vm.soloModeMix) }
+                    )
+                    PillChip(
+                        text = if (vm.hwSceneKeyLock) "Cenas: LOCK" else "Cenas: LIVRE",
+                        active = vm.hwSceneKeyLock,
+                        activeColor = Color(0xFFE67E22),
+                        onClick = { vm.updateHwSceneKeyLock(!vm.hwSceneKeyLock) }
+                    )
+                    if (rdSupported) {
+                        PillChip(
+                            text = if (vm.hwWifiEnabled) "Wi-Fi: ON" else "Wi-Fi: OFF",
+                            active = vm.hwWifiEnabled,
+                            activeColor = Color(0xFF27AE60),
+                            onClick = { vm.updateHwWifiEnabled(!vm.hwWifiEnabled) }
+                        )
+                        PillChip(
+                            text = if (vm.hwPanelLocked) "Painel: LOCK" else "Painel: LIVRE",
+                            active = vm.hwPanelLocked,
+                            activeColor = Color(0xFFE74C3C),
+                            onClick = { vm.updateHwPanelLock(!vm.hwPanelLocked) }
+                        )
+                    }
+                }
+                if (rdSupported) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Lâmpada Painel: ${vm.hwPanelLamp}%", color = Color(0xFFB5C4D8), fontSize = 12.sp)
+                        Slider(
+                            value = vm.hwPanelLamp.toFloat(),
+                            onValueChange = { vm.updateHwPanelLamp(it.toInt()) },
+                            valueRange = 0f..100f,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            }
+        }
+
         // Personal Monitor Mode ("Meu Fone")
         Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF141D2B))) {
             Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {

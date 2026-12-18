@@ -642,7 +642,7 @@ float Axios24State::comp_ratio(uint8_t group, size_t ch) const {
 void Axios24State::set_comp_ratio(uint8_t group, size_t ch, float ratio) {
     auto [en_p, th_p, rt_p, at_p, rl_p, gn_p] = comp_base_offsets(group);
     (void)en_p; (void)th_p; (void)at_p; (void)rl_p; (void)gn_p;
-    float scale = (hw_link.firmware_layout == FirmwareLayout::Ax24e2511) ? 100.0f : 10.0f;
+    float scale = (hw_link.firmware_layout == FirmwareLayout::Legacy) ? 10.0f : 100.0f;
     uint16_t raw = static_cast<uint16_t>(std::round(std::clamp(ratio, 1.0f, 20.0f) * scale));
     set_group_param(group, ch, rt_p, raw);
 }
@@ -906,6 +906,26 @@ bool Axios24State::channel_solo(SelectedChannel sel) const {
 }
 
 void Axios24State::set_channel_solo(SelectedChannel sel, bool solo) {
+    auto [group, ch] = sel.group_and_index();
+    if (group == 4) return;
+    if (solo && !solo_mode_mix && (hw_link.mode.is_demo() || !firmware_is_duonn_rd(hw_link.firmware_layout))) {
+        for (size_t i = 0; i < 25; ++i) {
+            SelectedChannel other = SelectedChannel::Input(i);
+            if (!(other == sel) && channel_solo(other)) set_channel_solo_raw(other, false);
+        }
+        for (size_t i = 0; i < 2; ++i) {
+            SelectedChannel other = SelectedChannel::Fx(i);
+            if (!(other == sel) && channel_solo(other)) set_channel_solo_raw(other, false);
+        }
+        for (size_t i = 0; i < 10; ++i) {
+            SelectedChannel other = SelectedChannel::Output(i);
+            if (!(other == sel) && channel_solo(other)) set_channel_solo_raw(other, false);
+        }
+    }
+    set_channel_solo_raw(sel, solo);
+}
+
+void Axios24State::set_channel_solo_raw(SelectedChannel sel, bool solo) {
     auto [group, ch] = sel.group_and_index();
     if (group == 4) return;
     uint16_t level = solo ? 0x04B0u : 0u;
@@ -1340,6 +1360,9 @@ void Axios24State::import_scn_file(const std::string& path) {
         push_undo("Importar " + scn->name);
         save_auto_backup();
         regs = scn->regs;
+        for (const auto& [er, ev] : scn->ext_regs) {
+            ext_regs[er] = ev;
+        }
         size_t idx = active_scene_idx;
         scenes[idx] = scn->regs;
         std::string nm_trim = trim_ini(scn->name);
@@ -1656,7 +1679,11 @@ void Axios24State::save_user_prefs() const {
     std::ostringstream oss;
     oss << "DARK_THEME=" << (dark_theme ? 1 : 0) << "\n";
     oss << "AUTOMIX_ON=" << (automix_enabled ? 1 : 0) << "\n";
-    oss << "FW_LAYOUT=" << ((hw_link.firmware_layout == FirmwareLayout::Legacy) ? "LEGACY" : "AX24E") << "\n";
+    oss << "FW_LAYOUT="
+        << (hw_link.firmware_layout == FirmwareLayout::Legacy
+                ? "LEGACY"
+                : (hw_link.firmware_layout == FirmwareLayout::DuonnRd103 ? "DUONN_RD" : "AX24E"))
+        << "\n";
     for (size_t i = 0; i < 60; ++i) {
         if (!channel_names[i].empty()) {
             std::string clean = channel_names[i];
@@ -1711,7 +1738,9 @@ void Axios24State::load_user_prefs() {
         } else if (k == "FW_LAYOUT") {
             std::string up = v;
             for (char& c : up) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-            hw_link.firmware_layout = (up == "LEGACY") ? FirmwareLayout::Legacy : FirmwareLayout::Ax24e2511;
+            hw_link.firmware_layout = (up == "LEGACY")
+                ? FirmwareLayout::Legacy
+                : ((up == "DUONN_RD") ? FirmwareLayout::DuonnRd103 : FirmwareLayout::Ax24e2511);
         } else if (k.rfind("NAME_", 0) == 0) {
             int idx = std::atoi(k.c_str() + 5);
             if (idx >= 0 && idx < 60 && !v.empty()) channel_names[idx] = v;
@@ -1856,13 +1885,27 @@ void Axios24State::tick(float dt) {
             case NetEventKind::ParamUpdates: {
                 got_hw_packet = true;
                 for (const auto& [r, _] : ev.param_updates) {
-                    if (static_cast<size_t>(r) >= NUM_REGS) {
-                        hw_link.firmware_layout = FirmwareLayout::Ax24e2511;
+                    if (r >= EXT_REG_BASE) {
+                        hw_link.firmware_layout = FirmwareLayout::DuonnRd103;
                         break;
+                    }
+                    if (static_cast<size_t>(r) >= NUM_REGS && hw_link.firmware_layout == FirmwareLayout::Legacy) {
+                        hw_link.firmware_layout = FirmwareLayout::Ax24e2511;
                     }
                 }
                 FirmwareLayout layout = hw_link.firmware_layout;
                 for (const auto& [reg, val] : ev.param_updates) {
+                    if (reg >= EXT_REG_BASE) {
+                        ext_regs[reg] = val;
+                        if (reg == REG_RD_SOLO_MODE) {
+                            solo_mode_mix = (val != 0);
+                        }
+                        continue;
+                    }
+                    // Only treat 0x0CE6 as lock status on DUONN-RD 1.0.3! On Legacy / AX24E 25.11, 0x0CE6 is a regular DSP register.
+                    if (firmware_is_duonn_rd(layout) && reg == REG_RD_LOCK_STATUS) {
+                        hw_panel_locked = (val != 0);
+                    }
                     if ((reg >= 0x02 && reg <= 0x0E) || (reg >= 0x29 && reg <= 0x2F)) {
                         if (val != 0) {
                             float lo_db = std::clamp(static_cast<float>(static_cast<int8_t>(val & 0xFFu)), -90.0f, 3.0f);
@@ -1925,6 +1968,48 @@ void Axios24State::tick(float dt) {
                     : std::clamp(-60.0f + (static_cast<float>(peak_hw) / 100.0f) * 60.0f, -90.0f, 2.0f);
                 if (channel_meters_db[36] <= -89.0f && master_db > -89.0f) channel_meters_db[36] = master_db;
                 if (channel_meters_db[37] <= -89.0f && master_db > -89.0f) channel_meters_db[37] = master_db;
+                break;
+            }
+            case NetEventKind::KvReply: {
+                got_hw_packet = true;
+                FirmwareLayout prev_layout = hw_link.firmware_layout;
+                std::istringstream iss(ev.text);
+                std::string line;
+                while (std::getline(iss, line)) {
+                    size_t eq = line.find('=');
+                    if (eq == std::string::npos) continue;
+                    std::string k = trim_ini(line.substr(0, eq));
+                    std::string v = trim_ini(line.substr(eq + 1));
+                    std::string ku = k, vu = v;
+                    for (char& c : ku) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+                    for (char& c : vu) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+                    if (ku == "FW_VER" && !v.empty()) {
+                        fw_version = v;
+                        if (auto layout = firmware_detect(device_name, fw_version)) {
+                            hw_link.firmware_layout = *layout;
+                        }
+                    } else if (ku == "DEVNAME" && !v.empty()) {
+                        device_name = v;
+                        if (auto layout = firmware_detect(device_name, fw_version)) {
+                            hw_link.firmware_layout = *layout;
+                        }
+                    } else if (ku == "WIFI_EN") {
+                        hw_wifi_enabled = (vu == "ON" || vu == "1" || vu == "TRUE");
+                    } else if (ku == "LOCK") {
+                        hw_panel_locked = (vu == "ON" || vu == "1" || vu == "TRUE");
+                    } else if (ku == "SCENEKEYLOCK") {
+                        scene_key_lock = (vu == "ON" || vu == "1" || vu == "TRUE");
+                    } else if (ku == "LAMP") {
+                        int b = std::atoi(v.c_str());
+                        if (b >= 0 && b <= 100) hw_panel_lamp = static_cast<uint8_t>(b);
+                    }
+                }
+                if (!firmware_is_duonn_rd(prev_layout) && firmware_is_duonn_rd(hw_link.firmware_layout)) {
+                    hw_link.read_duonn_rd_status();
+                }
+                if (!firmware_is_duonn_rd(hw_link.firmware_layout)) {
+                    hw_panel_locked = false;
+                }
                 break;
             }
             case NetEventKind::DeviceDiscovered: {
@@ -2416,10 +2501,75 @@ bool Axios24State::any_channel_soloed() const {
 }
 
 void Axios24State::clear_all_solos() {
+    if (firmware_is_duonn_rd(hw_link.firmware_layout)) {
+        hw_link.send_raw_device_reg(REG_RD_CLEAR_SOLO, 1);
+    }
     for (size_t i = 0; i < 25; ++i) set_channel_solo(SelectedChannel::Input(i), false);
     for (size_t i = 0; i < 2; ++i) set_channel_solo(SelectedChannel::Fx(i), false);
     for (size_t i = 0; i < 10; ++i) set_channel_solo(SelectedChannel::Output(i), false);
     toast("Todos os Solos (S) foram desativados!");
+}
+
+uint16_t Axios24State::get_ext_reg(uint16_t dev_reg) const {
+    auto it = ext_regs.find(dev_reg);
+    return (it != ext_regs.end()) ? it->second : 0;
+}
+
+void Axios24State::set_ext_reg(uint16_t dev_reg, uint16_t val) {
+    ext_regs[dev_reg] = val;
+    if (firmware_is_duonn_rd(hw_link.firmware_layout)) {
+        hw_link.send_raw_device_reg(dev_reg, val);
+    }
+}
+
+void Axios24State::set_solo_mode_mix(bool mix) {
+    solo_mode_mix = mix;
+    if (firmware_is_duonn_rd(hw_link.firmware_layout)) {
+        set_ext_reg(REG_RD_SOLO_MODE, mix ? 1 : 0);
+    }
+    toast(mix ? "Solo Mode: MIX SOLO (vários solos ao mesmo tempo)"
+              : "Solo Mode: LAST SOLO (novo solo substitui o anterior)");
+}
+
+void Axios24State::set_hw_wifi_enabled(bool on) {
+    if (!hw_link.mode.is_demo() && !firmware_is_duonn_rd(hw_link.firmware_layout)) {
+        toast("Controle de rádio Wi-Fi exige firmware DUONN-RD 1.0.3 na mesa.");
+        return;
+    }
+    hw_wifi_enabled = on;
+    hw_link.send_kv(on ? "WIFI_EN=on\n" : "WIFI_EN=off\n", true);
+    toast(on ? "Wi-Fi da mesa: LIGADO (WIFI_EN=on)" : "Wi-Fi da mesa: DESLIGADO (WIFI_EN=off)");
+}
+
+void Axios24State::set_hw_panel_lock(bool locked, const std::string& pwd) {
+    if (!hw_link.mode.is_demo() && !firmware_is_duonn_rd(hw_link.firmware_layout)) {
+        toast("Trava remota do painel físico exige firmware DUONN-RD 1.0.3 (use LOCK no topo p/ travar o App).");
+        return;
+    }
+    hw_panel_locked = locked;
+    if (locked) {
+        hw_link.send_kv("CMD=FORCELOCK\nLOCK=ON\n", true);
+    } else {
+        hw_link.send_kv("CMD=CHGLOCK\nPWD=" + pwd + "\nLOCK=OFF\n", true);
+    }
+    hw_link.send_raw_device_reg(REG_RD_LOCK_STATUS, locked ? 1 : 0);
+    toast(locked ? "Painel físico da mesa TRAVADO (LOCK=ON)" : "Painel físico da mesa DESTRAVADO (LOCK=OFF)");
+}
+
+void Axios24State::set_hw_scene_key_lock(bool locked) {
+    scene_key_lock = locked;
+    const char* cmd = firmware_is_duonn_rd(hw_link.firmware_layout)
+        ? (locked ? "CMD=SCENEKEYLOCK\nSCENEKEYLOCK=ON\n" : "CMD=SCENEKEYLOCK\nSCENEKEYLOCK=OFF\n")
+        : (locked ? "SCENEKEYLOCK=1\n" : "SCENEKEYLOCK=0\n");
+    hw_link.send_kv(cmd, true);
+    toast(locked ? "Tecla Física de Cenas TRAVADA" : "Tecla Física de Cenas LIBERADA");
+}
+
+void Axios24State::set_hw_panel_lamp(uint8_t brightness) {
+    if (!hw_link.mode.is_demo() && !firmware_is_duonn_rd(hw_link.firmware_layout)) return;
+    uint8_t b = std::min<uint8_t>(brightness, 100);
+    hw_panel_lamp = b;
+    hw_link.send_kv("LAMP=" + std::to_string(static_cast<unsigned>(b)) + "\n", true);
 }
 
 void Axios24State::trigger_stream_deck_macro(size_t idx) {
